@@ -1,0 +1,32 @@
+[project]
+name = "sorimd"
+version = "0.1.0"
+description = "Local offline Korean-focused Speech-to-Text CLI for .m4a recordings (Windows 11 / Intel & AMD / 16GB RAM friendly, LLM & Skill ready)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Kyunghwan Kim", email = "redjade@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "click>=8.5.1",
+    "faster-whisper>=1.2.1",
+    "psutil>=7.2.2",
+    "sounddevice>=0.5.6",
+]
+
+[project.scripts]
+sorimd = "sorimd.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
