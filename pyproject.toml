@@ -1,6 +1,6 @@
 [project]
 name = "sorimd"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local offline Korean-focused Speech-to-Text CLI for .m4a recordings (Windows 11 / Intel & AMD / 16GB RAM friendly, LLM & Skill ready)"
 readme = "README.md"
 license = "MIT"

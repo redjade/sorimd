@@ -166,10 +166,27 @@ def decode_to_wav_16k_mono(source_path: Path, target_wav_path: Path) -> Path:
 
 def estimate_cpu_time_minutes(
     duration_seconds: float,
-    model_name: str = "large-v3-turbo",
-    engine_name: str = "faster-whisper",
+    model_name: str = "cohere-2",
+    engine_name: str = "crispasr",
 ) -> tuple[float, float]:
-    """Return a rough (low_min, high_min) runtime estimate for CPU int8 or Vulkan GPU."""
+    """Return a rough (low_min, high_min) runtime estimate for CrispASR, Vulkan Whisper, or CPU int8."""
+    if engine_name == "crispasr":
+        # Calibrated on AMD Ryzen 7 PRO 7840U (Radeon 780M Vulkan iGPU + CPU fallback):
+        # - cohere-2 Q8_0: ~17.7x Vulkan (0.056 RTF) / ~7.0x CPU (0.143 RTF)
+        # - cohere-2 Q5_K: ~19.8x Vulkan (0.050 RTF) / ~8.1x CPU (0.123 RTF)
+        # - cohere-2-nano: ~35x Vulkan (0.028 RTF) / ~24x CPU (0.042 RTF)
+        crisp_ranges: dict[str, tuple[float, float]] = {
+            "cohere-2": (0.045, 0.13),
+            "cohere-2-q8_0": (0.050, 0.14),
+            "cohere-2-q5_k": (0.045, 0.12),
+            "cohere-2-nano": (0.025, 0.06),
+        }
+        low_rtf, high_rtf = crisp_ranges.get(model_name, (0.045, 0.14))
+        return (
+            round((duration_seconds * low_rtf) / 60.0, 1),
+            round((duration_seconds * high_rtf) / 60.0, 1),
+        )
+
     if engine_name == "whisper-cpp":
         # Vulkan AMD/Intel iGPU rough RTF ranges (3-4x faster than CPU int8)
         vk_ranges: dict[str, tuple[float, float]] = {

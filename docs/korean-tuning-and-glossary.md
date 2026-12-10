@@ -1,6 +1,6 @@
 # 한국어 STT 품질 튜닝 · 용어집(Glossary) & 오인식 교정표 활용 가이드
 
-장시간(1~2시간) 한국어 회의·강의 녹음에서 Whisper(`large-v3-turbo`)의 일반 문장 인식률은 이미 높지만,  
+장시간(1~2시간) 한국어 회의·강의 녹음에서 기본 모델인 **Cohere Transcribe 2.0 (`cohere-2`)** 및 레거시 Whisper(`large-v3-turbo`)의 일반 문장 인식률은 높지만,  
 실제 오인식의 대부분은 **조직 고유의 제품명·약어·프로젝트명·인명**에서 발생합니다.
 
 이 문서는 **1단계 STT 용어집**과 **2단계 LLM 오인식 교정표**를 함께 운영해, 녹음을 쌓을수록 정확도가 올라가는 워크플로우를 정리합니다.
@@ -48,9 +48,13 @@ CI/CD
 * **한 줄에 표기 단어(또는 짧은 고유명사 구) 1개만** 적습니다. (`git diff` 추적에도 유리)
 * **긴 설명 문장은 쓰지 않습니다.** 설명이나 정의는 2단계 `context.md`로 분리하세요.
 * **핵심 30~80개 수준**을 유지합니다. 수백 개를 무작정 넣으면 부스팅 효과가 희석됩니다.
-* 회의 주제가 뚜렷하면 `--prompt`에 **짧은 자연어 문장 1줄**을 같이 주면 효과가 더 좋습니다.
+* **Cohere 2 (`crispasr`) 주의사항**:
+  * Cohere Transcribe 2는 자유 문장 `--prompt`를 지원하지 않으므로, 고유명사 힌트는 반드시 `--glossary-file` / `--hotwords`로 전달합니다.
+  * CrispASR의 greedy logit boost가 과도하면 드물게 특정 단어가 반복될 수 있어, `sorimd`는 보수적인 기본값 `--hotwords-boost 1.0`과 반복 루프 자동 가드를 적용합니다. 반복이 보이면 `--hotwords-boost 0.8`로 낮추거나 용어집 수를 줄이세요.
+* 레거시 Whisper 엔진(`whisper-cpp` / `faster-whisper`)에서는 회의 주제가 뚜렷할 때 `--prompt`에 **짧은 자연어 문장 1줄**을 같이 주면 효과가 더 좋습니다.
   ```powershell
   uv run sorimd transcribe meeting.m4a `
+    --model large-v3-turbo `
     --prompt "백엔드 아키텍처 및 Q4 로드맵 주간 회의" `
     --glossary-file ".\glossary.txt"
   ```
@@ -102,6 +106,6 @@ STT가 아무리 좋아도 발음이 겹치거나 빠르게 말한 영문 약어
 |---|---|---|
 | 문단이 너무 잘게 쪼개짐 (강의/독백) | `--paragraph-gap 3.5` | 침묵 3.5초 이상일 때만 새 시간대 블록 생성 |
 | 대화가 빠르게 오감 (회의/토론) | `--paragraph-gap 1.8` 또는 `--layout segments` | 짧은 발화 전환을 더 세밀하게 타임스탬프로 보존 |
-| CPU 처리 시간을 20~35% 더 줄이고 싶을 때 | `--beam-size 2` (또는 `1`) | 기본 `5` 대비 속도 향상 (2단계 LLM 교정표와 병행 시 실용적) |
-| 목소리가 아주 작아 일부가 잘릴 때 | `--no-vad` 또는 `--vad-min-silence-ms 800` | VAD 컷 기준 완화 |
-| 16GB RAM 노트북에서 2~3개 파일 연속 처리 | 기본값 그대로 (`int8`/Vulkan, 순차 큐, `--skip-existing`) | 최대 메모리 ~2GB 이내 유지, 중단 후 재실행 시 완료 파일 자동 스킵 |
+| 16GB RAM 노트북에서 메모리 여유가 적을 때 | 기본 `cohere-2` (자동 `Q5_K` 전환) 또는 `--model cohere-2-q5_k` / `cohere-2-nano` | `Q8_0`(~4.4GB) 대신 `Q5_K`(~2.9GB) / `Nano`(~1.3GB)로 쾌적하게 순차 처리 |
+| CPU 처리 시간을 더 줄이고 싶을 때 | `--model cohere-2-nano` (Cohere) 또는 `--beam-size 2` (Whisper) | Nano는 CPU 단독에서도 ~24배속 초고속 처리 |
+| 목소리가 아주 작아 Whisper에서 잘릴 때 | 기본 `cohere-2` 사용 (외부 VAD 없이 원거리 음성 강건) 또는 Whisper `--no-vad` | Cohere 2는 자체 35초 무음 청킹 + 무음 환각 0.00%로 원거리 회의에 특히 유리 |

@@ -86,7 +86,9 @@ def test_doctor_and_models_json_output() -> None:
     mod_res = runner.invoke(cli_module.cli, ["models", "list", "--json"])
     assert mod_res.exit_code == 0
     mod_payload = json.loads(mod_res.output)
-    assert mod_payload["default_model"] == "large-v3-turbo"
+    assert mod_payload["default_model"] == "cohere-2"
+    assert any(m["name"] == "cohere-2-q8_0" for m in mod_payload["gguf_models"])
+    assert any(m["name"] == "cohere-2-q5_k" for m in mod_payload["gguf_models"])
     assert any(m["name"] == "large-v3-turbo" for m in mod_payload["models"])
 
 
@@ -140,10 +142,11 @@ def test_transcribe_batch_skip_glossary_and_clean_json_stdout(
     assert payload["offline"] is True
     assert payload["succeeded"] == 2
     assert payload["skipped"] == 0
-    assert payload["model"] == "large-v3-turbo"
+    assert payload["model"] == "cohere-2"
     assert payload["language"] == "ko"
     assert "resources" in payload
-    assert "Model    : large-v3-turbo | Language: ko" in res.stderr
+    assert "Model    : cohere-2" in res.stderr
+    assert "Language: ko" in res.stderr
     assert "Initial est :" in res.stderr
     assert "ETA " in res.stderr
     assert "CPU " in res.stderr

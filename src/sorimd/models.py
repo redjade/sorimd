@@ -9,6 +9,7 @@ from typing import Any
 from faster_whisper.utils import _MODELS as FASTER_WHISPER_MODELS
 from huggingface_hub import hf_hub_download, snapshot_download
 from huggingface_hub.constants import HF_HUB_CACHE
+import psutil
 
 from sorimd.vulkan import get_sorimd_home
 
@@ -24,7 +25,20 @@ SUPPORTED_AUDIO_EXTENSIONS: tuple[str, ...] = (
     ".wma",
 )
 
-DEFAULT_MODEL = "large-v3-turbo"
+DEFAULT_MODEL = "cohere-2"
+LEGACY_WHISPER_DEFAULT_MODEL = "large-v3-turbo"
+
+COHERE_ADAPTIVE_ALIAS = "cohere-2"
+COHERE_HIGH_QUALITY_ALIAS = "cohere-2-q8_0"
+COHERE_LOW_MEM_ALIAS = "cohere-2-q5_k"
+COHERE_NANO_ALIAS = "cohere-2-nano"
+
+# Live RAM thresholds for adaptive 'cohere-2' selection right before execution:
+# - Q8_0 uses ~4.4GB Peak RSS; Q5_K uses ~2.9GB Peak RSS.
+# - Switch to Q5_K when available RAM < 6.5GB, or on 16GB-class machines with < 8.0GB available.
+COHERE_Q8_MIN_AVAIL_RAM_GB = 6.5
+COHERE_16GB_CLASS_MAX_TOTAL_GB = 17.0
+COHERE_16GB_Q8_MIN_AVAIL_RAM_GB = 8.0
 
 MODEL_ALLOW_PATTERNS: tuple[str, ...] = (
     "config.json",
@@ -384,7 +398,7 @@ def find_cached_ggml_vad_model(cache_dir: Path | None = None) -> Path | None:
 
 
 def pull_ggml_model(
-    model_name: str = DEFAULT_MODEL,
+    model_name: str = LEGACY_WHISPER_DEFAULT_MODEL,
     cache_dir: Path | None = None,
     include_vad: bool = True,
 ) -> tuple[Path, Path | None]:
@@ -435,6 +449,347 @@ def list_ggml_model_status(cache_dir: Path | None = None) -> list[dict[str, Any]
                 "approx_download_mb": size_mb,
                 "approx_vram_gb": vram_gb,
                 "note": note,
+            }
+        )
+    return rows
+
+
+# --- CrispASR GGUF (Cohere Transcribe 2.0) model catalog & memory-aware selection ---
+
+
+@dataclass(frozen=True, slots=True)
+class CrispASRModelSpec:
+    """Metadata for a CrispASR GGUF model (Cohere Transcribe 2.0 family)."""
+
+    name: str
+    repo_id: str
+    filename: str
+    backend: str
+    approx_download_mb: int
+    approx_ram_gb: float
+    korean_quality: str
+    speed_note: str
+    note: str
+
+
+CRISPASR_MODEL_SPECS: dict[str, CrispASRModelSpec] = {
+    COHERE_ADAPTIVE_ALIAS: CrispASRModelSpec(
+        name=COHERE_ADAPTIVE_ALIAS,
+        repo_id="cstr/cohere-transcribe-2.0-GGUF",
+        filename="cohere-transcribe-2-q8_0.gguf",
+        backend="cohere_v2",
+        approx_download_mb=2300,
+        approx_ram_gb=4.4,
+        korean_quality="highest",
+        speed_note="~18-20x Vulkan iGPU / ~7-8x CPU",
+        note="Default adaptive alias: prefers Q8_0, auto-switches to Q5_K on low available RAM",
+    ),
+    COHERE_HIGH_QUALITY_ALIAS: CrispASRModelSpec(
+        name=COHERE_HIGH_QUALITY_ALIAS,
+        repo_id="cstr/cohere-transcribe-2.0-GGUF",
+        filename="cohere-transcribe-2-q8_0.gguf",
+        backend="cohere_v2",
+        approx_download_mb=2300,
+        approx_ram_gb=4.4,
+        korean_quality="highest",
+        speed_note="~18x Vulkan iGPU / ~7x CPU",
+        note="Cohere Transcribe 2 (2B Q8_0 — near-lossless FP32 parity, best Korean far-field accuracy)",
+    ),
+    COHERE_LOW_MEM_ALIAS: CrispASRModelSpec(
+        name=COHERE_LOW_MEM_ALIAS,
+        repo_id="cstr/cohere-transcribe-2.0-GGUF",
+        filename="cohere-transcribe-2-q5_k.gguf",
+        backend="cohere_v2",
+        approx_download_mb=1500,
+        approx_ram_gb=2.9,
+        korean_quality="high+",
+        speed_note="~20x Vulkan iGPU / ~8x CPU",
+        note="Cohere Transcribe 2 (2B Q5_K — 16GB RAM low-memory option, ~1.5GB less RAM)",
+    ),
+    COHERE_NANO_ALIAS: CrispASRModelSpec(
+        name=COHERE_NANO_ALIAS,
+        repo_id="cstr/cohere-transcribe-2.0-nano-GGUF",
+        filename="cohere-transcribe-2-nano-q8_0.gguf",
+        backend="cohere_v2",
+        approx_download_mb=504,
+        approx_ram_gb=1.3,
+        korean_quality="high",
+        speed_note="~35x Vulkan iGPU / ~24x CPU",
+        note="Cohere Transcribe 2 Nano (450M Q8_0 — ultra-fast & lightweight)",
+    ),
+}
+
+CRISPASR_CATALOG_ORDER: tuple[str, ...] = (
+    COHERE_ADAPTIVE_ALIAS,
+    COHERE_HIGH_QUALITY_ALIAS,
+    COHERE_LOW_MEM_ALIAS,
+    COHERE_NANO_ALIAS,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CrispASRModelSelection:
+    """Result of memory-aware model resolution right before transcription."""
+
+    requested_model: str
+    selected_model: str
+    preferred_model: str
+    model_path: Path | None
+    auto_switched: bool
+    reason: str
+    warning: str | None = None
+    total_ram_gb: float = 0.0
+    available_ram_gb: float = 0.0
+
+
+def get_gguf_models_dir() -> Path:
+    """Return managed cache folder for CrispASR GGUF models."""
+    return get_sorimd_home() / "gguf-models"
+
+
+def is_crispasr_model(model_name: str) -> bool:
+    """Return True if `model_name` refers to a known CrispASR alias or local .gguf path."""
+    cleaned = model_name.strip()
+    if cleaned in CRISPASR_MODEL_SPECS:
+        return True
+    return cleaned.lower().endswith(".gguf")
+
+
+def resolve_crispasr_spec(model_name: str) -> CrispASRModelSpec | None:
+    return CRISPASR_MODEL_SPECS.get(model_name.strip())
+
+
+def _sample_ram_gb(
+    total_ram_gb: float | None = None,
+    available_ram_gb: float | None = None,
+) -> tuple[float, float]:
+    if total_ram_gb is not None and available_ram_gb is not None:
+        return float(total_ram_gb), float(available_ram_gb)
+    vm = psutil.virtual_memory()
+    tot = float(total_ram_gb) if total_ram_gb is not None else (vm.total / (1024**3))
+    avail = float(available_ram_gb) if available_ram_gb is not None else (vm.available / (1024**3))
+    return round(tot, 2), round(avail, 2)
+
+
+def choose_preferred_cohere_variant(
+    *,
+    total_ram_gb: float | None = None,
+    available_ram_gb: float | None = None,
+) -> tuple[str, str, float, float]:
+    """Pick 'cohere-2-q8_0' or 'cohere-2-q5_k' based on live system RAM right before run."""
+    tot, avail = _sample_ram_gb(total_ram_gb, available_ram_gb)
+    low_mem = (avail < COHERE_Q8_MIN_AVAIL_RAM_GB) or (
+        tot <= COHERE_16GB_CLASS_MAX_TOTAL_GB and avail < COHERE_16GB_Q8_MIN_AVAIL_RAM_GB
+    )
+    if low_mem:
+        return (
+            COHERE_LOW_MEM_ALIAS,
+            f"가용 RAM {avail:.1f}GB / 전체 {tot:.1f}GB -> 저메모리 {COHERE_LOW_MEM_ALIAS} 우선 선택",
+            tot,
+            avail,
+        )
+    return (
+        COHERE_HIGH_QUALITY_ALIAS,
+        f"가용 RAM {avail:.1f}GB / 전체 {tot:.1f}GB -> 고품질 {COHERE_HIGH_QUALITY_ALIAS} 우선 선택",
+        tot,
+        avail,
+    )
+
+
+def find_cached_crispasr_model(
+    model_name: str,
+    cache_dir: Path | None = None,
+) -> Path | None:
+    """Return local path to a CrispASR GGUF file if it exists on disk or in cache."""
+    direct = Path(model_name).expanduser()
+    if direct.is_file():
+        return direct.resolve()
+
+    spec = resolve_crispasr_spec(model_name)
+    if spec is None:
+        if model_name.lower().endswith(".gguf") and "/" not in model_name and "\\" not in model_name:
+            local_dir = (cache_dir or get_gguf_models_dir()).expanduser().resolve()
+            cand = local_dir / model_name
+            return cand.resolve() if cand.is_file() else None
+        return None
+
+    local_dir = (cache_dir or get_gguf_models_dir()).expanduser().resolve()
+    direct_cached = local_dir / spec.filename
+    if direct_cached.is_file():
+        return direct_cached.resolve()
+
+    try:
+        found = hf_hub_download(
+            repo_id=spec.repo_id,
+            filename=spec.filename,
+            local_dir=str(local_dir),
+            local_files_only=True,
+        )
+        p = Path(found)
+        return p.resolve() if p.is_file() else None
+    except Exception:
+        return None
+
+
+def resolve_crispasr_model_for_run(
+    requested_model: str,
+    *,
+    cache_dir: Path | None = None,
+    offline: bool = True,
+    total_ram_gb: float | None = None,
+    available_ram_gb: float | None = None,
+) -> CrispASRModelSelection:
+    """Inspect live RAM right before execution and resolve the best CrispASR GGUF model.
+
+    - If `requested_model == 'cohere-2'`, dynamically chooses between `cohere-2-q8_0`
+      and `cohere-2-q5_k` based on current available/total RAM.
+    - In offline mode, falls back to the sibling quantization if only one is cached
+      (emitting a clear warning instead of failing unnecessarily).
+    - If the user explicitly requested a concrete variant (`cohere-2-q8_0`,
+      `cohere-2-q5_k`, `cohere-2-nano`, or a `.gguf` path), honors it strictly.
+    """
+    tot, avail = _sample_ram_gb(total_ram_gb, available_ram_gb)
+    cleaned = requested_model.strip()
+
+    if cleaned != COHERE_ADAPTIVE_ALIAS:
+        cached = find_cached_crispasr_model(cleaned, cache_dir=cache_dir)
+        return CrispASRModelSelection(
+            requested_model=cleaned,
+            selected_model=cleaned,
+            preferred_model=cleaned,
+            model_path=cached,
+            auto_switched=False,
+            reason=f"명시 지정 모델 '{cleaned}' 사용",
+            warning=None,
+            total_ram_gb=tot,
+            available_ram_gb=avail,
+        )
+
+    preferred, reason, tot, avail = choose_preferred_cohere_variant(
+        total_ram_gb=tot,
+        available_ram_gb=avail,
+    )
+    fallback = (
+        COHERE_HIGH_QUALITY_ALIAS
+        if preferred == COHERE_LOW_MEM_ALIAS
+        else COHERE_LOW_MEM_ALIAS
+    )
+
+    preferred_path = find_cached_crispasr_model(preferred, cache_dir=cache_dir)
+    if preferred_path is not None:
+        switched = preferred != COHERE_HIGH_QUALITY_ALIAS
+        return CrispASRModelSelection(
+            requested_model=cleaned,
+            selected_model=preferred,
+            preferred_model=preferred,
+            model_path=preferred_path,
+            auto_switched=switched,
+            reason=reason,
+            warning=None,
+            total_ram_gb=tot,
+            available_ram_gb=avail,
+        )
+
+    # Preferred variant is not cached locally yet
+    if offline:
+        fallback_path = find_cached_crispasr_model(fallback, cache_dir=cache_dir)
+        if fallback_path is not None:
+            if preferred == COHERE_LOW_MEM_ALIAS:
+                warn = (
+                    f"가용 RAM이 부족해({avail:.1f}GB) 저메모리 '{COHERE_LOW_MEM_ALIAS}'를 권장하지만 "
+                    f"로컬 캐시에 없어 '{COHERE_HIGH_QUALITY_ALIAS}'로 실행합니다. "
+                    f"저메모리 모델 추가: 'sorimd models pull {COHERE_LOW_MEM_ALIAS}'"
+                )
+            else:
+                warn = (
+                    f"'{COHERE_HIGH_QUALITY_ALIAS}'가 로컬 캐시에 없어 캐시된 '{COHERE_LOW_MEM_ALIAS}'로 실행합니다. "
+                    f"고품질 모델 추가: 'sorimd models pull {COHERE_HIGH_QUALITY_ALIAS}'"
+                )
+            return CrispASRModelSelection(
+                requested_model=cleaned,
+                selected_model=fallback,
+                preferred_model=preferred,
+                model_path=fallback_path,
+                auto_switched=True,
+                reason=f"{reason} (캐시 폴백 -> {fallback})",
+                warning=warn,
+                total_ram_gb=tot,
+                available_ram_gb=avail,
+            )
+
+    # Neither cached (offline -> caller raises OfflineModelMissingError; online -> downloads preferred)
+    return CrispASRModelSelection(
+        requested_model=cleaned,
+        selected_model=preferred,
+        preferred_model=preferred,
+        model_path=None,
+        auto_switched=(preferred != COHERE_HIGH_QUALITY_ALIAS),
+        reason=reason,
+        warning=None,
+        total_ram_gb=tot,
+        available_ram_gb=avail,
+    )
+
+
+def pull_crispasr_model(
+    model_name: str = DEFAULT_MODEL,
+    cache_dir: Path | None = None,
+    *,
+    total_ram_gb: float | None = None,
+    available_ram_gb: float | None = None,
+) -> tuple[str, Path]:
+    """Download a CrispASR GGUF model to the local cache for offline use.
+
+    When `model_name == 'cohere-2'`, picks Q8_0 vs Q5_K based on system RAM.
+    Returns `(resolved_alias, downloaded_path)`.
+    """
+    cleaned = model_name.strip()
+    if cleaned == COHERE_ADAPTIVE_ALIAS:
+        resolved_alias, _, _, _ = choose_preferred_cohere_variant(
+            total_ram_gb=total_ram_gb,
+            available_ram_gb=available_ram_gb,
+        )
+    else:
+        resolved_alias = cleaned
+
+    spec = resolve_crispasr_spec(resolved_alias)
+    if spec is None:
+        known = ", ".join(CRISPASR_CATALOG_ORDER)
+        raise ValueError(
+            f"Unknown CrispASR model '{model_name}'. Choose one of: {known}."
+        )
+
+    local_dir = (cache_dir or get_gguf_models_dir()).expanduser().resolve()
+    local_dir.mkdir(parents=True, exist_ok=True)
+    downloaded = Path(
+        hf_hub_download(
+            repo_id=spec.repo_id,
+            filename=spec.filename,
+            local_dir=str(local_dir),
+        )
+    ).resolve()
+    return resolved_alias, downloaded
+
+
+def list_crispasr_model_status(cache_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Return cache status for recommended CrispASR (Cohere Transcribe 2.0) GGUF models."""
+    rows: list[dict[str, Any]] = []
+    for alias in (COHERE_HIGH_QUALITY_ALIAS, COHERE_LOW_MEM_ALIAS, COHERE_NANO_ALIAS):
+        spec = CRISPASR_MODEL_SPECS[alias]
+        cached_path = find_cached_crispasr_model(alias, cache_dir=cache_dir)
+        rows.append(
+            {
+                "name": spec.name,
+                "repo_id": spec.repo_id,
+                "filename": spec.filename,
+                "backend": spec.backend,
+                "cached": cached_path is not None,
+                "local_path": str(cached_path) if cached_path else None,
+                "approx_download_mb": spec.approx_download_mb,
+                "approx_ram_gb": spec.approx_ram_gb,
+                "korean_quality": spec.korean_quality,
+                "speed_note": spec.speed_note,
+                "note": spec.note,
             }
         )
     return rows

@@ -18,6 +18,7 @@ import numpy as np
 
 from sorimd import __version__
 from sorimd.audio import probe_audio
+from sorimd.crispasr_runtime import find_crispasr_library, is_crispasr_vulkan
 from sorimd.doctor import default_cpu_threads
 from sorimd.engines import TranscribeConfig, create_engine, resolve_engine_name
 from sorimd.formatter import (
@@ -547,7 +548,7 @@ class SettingsDialog(tk.Toplevel):
         ttk.Combobox(
             grid,
             textvariable=self.engine_var,
-            values=("auto", "whisper-cpp", "faster-whisper"),
+            values=("auto", "crispasr", "whisper-cpp", "faster-whisper"),
             width=18,
             state="readonly",
         ).grid(row=0, column=1, sticky=tk.W, padx=(8, 16), pady=5)
@@ -565,7 +566,18 @@ class SettingsDialog(tk.Toplevel):
         ttk.Combobox(
             grid,
             textvariable=self.model_var,
-            values=("large-v3-turbo", "large-v3-turbo-q5_0", "large-v3", "medium", "small", "tiny"),
+            values=(
+                "cohere-2",
+                "cohere-2-q8_0",
+                "cohere-2-q5_k",
+                "cohere-2-nano",
+                "large-v3-turbo",
+                "large-v3-turbo-q5_0",
+                "large-v3",
+                "medium",
+                "small",
+                "tiny",
+            ),
             width=22,
             state="readonly",
         ).grid(row=1, column=1, columnspan=2, sticky=tk.W, padx=(8, 0), pady=5)
@@ -998,13 +1010,24 @@ class SorimdApp:
 
     def _update_runtime_banner(self) -> None:
         eff_eng = self._effective_engine()
-        if eff_eng == "whisper-cpp":
+        if eff_eng == "crispasr":
+            crisp_lib = find_crispasr_library()
+            if crisp_lib and is_crispasr_vulkan(crisp_lib):
+                gpu_tag = f"Cohere 2 Vulkan ({self._vulkan_gpu_name})" if self._vulkan_gpu_name else "Cohere 2 Vulkan"
+            elif crisp_lib:
+                gpu_tag = f"Cohere 2 CPU ({self._threads}T)"
+            else:
+                gpu_tag = "Cohere 2 (setup-crispasr 필요)"
+        elif eff_eng == "whisper-cpp":
             gpu_tag = f"GPU 가속 ({self._vulkan_gpu_name})" if self._vulkan_gpu_name else "Vulkan GPU"
         else:
             gpu_tag = f"CPU int8 ({self._threads}T)"
         gl_tag = " · 용어집 ON" if self.glossary_var.get().strip() else ""
+        model_disp = (
+            "cohere-2 (RAM 자동)" if self.model_var.get() == "cohere-2" else self.model_var.get()
+        )
         self.runtime_banner_var.set(
-            f"● 준비됨  ·  모델: {self.model_var.get()}  ·  언어: {self.lang_var.get()}  ·  "
+            f"● 준비됨  ·  모델: {model_disp}  ·  언어: {self.lang_var.get()}  ·  "
             f"{gpu_tag}  ·  오프라인: {'ON' if self.offline_var.get() else 'OFF'}{gl_tag}"
         )
         self.folder_label_var.set(f"저장 폴더: {self.out_dir_var.get()}")
@@ -1390,52 +1413,62 @@ class SorimdApp:
                     offline=offline,
                 )
                 engine = create_engine(engine_name, config)
-                total = len(audio_paths)
-                last_md: Path | None = None
-                last_json: Path | None = None
-                last_meta: dict[str, Any] = {}
+                try:
+                    total = len(audio_paths)
+                    last_md: Path | None = None
+                    last_json: Path | None = None
+                    last_meta: dict[str, Any] = {}
 
-                for idx, audio_path in enumerate(audio_paths, start=1):
-                    target_dir = audio_path.parent if audio_path.parent == out_dir else out_dir
-                    md_path = target_dir / f"{audio_path.stem}.transcript.md"
-                    json_path = target_dir / f"{audio_path.stem}.transcript.json"
+                    for idx, audio_path in enumerate(audio_paths, start=1):
+                        target_dir = audio_path.parent if audio_path.parent == out_dir else out_dir
+                        md_path = target_dir / f"{audio_path.stem}.transcript.md"
+                        json_path = target_dir / f"{audio_path.stem}.transcript.json"
 
-                    if not overwrite and md_path.is_file():
-                        self._events.put(("log", f"[{idx}/{total}] 이미 존재해 스킵: {md_path.name}"))
+                        if not overwrite and md_path.is_file():
+                            self._events.put(("log", f"[{idx}/{total}] 이미 존재해 스킵: {md_path.name}"))
+                            last_md = md_path
+                            continue
+
+                        info = probe_audio(audio_path)
+                        tracker = ProgressTracker(
+                            info.duration_seconds, model, self._monitor, engine_name=engine_name
+                        )
+                        est = tracker.initial_estimate()
+                        self._events.put(
+                            ("init", (idx, total, audio_path, info, est, engine_name, model, lang_raw, offline))
+                        )
+
+                        last_pct = -1.0
+
+                        def _on_prog(pos: float, dur: float, segs: int) -> None:
+                            nonlocal last_pct
+                            snap = tracker.update(pos, segs)
+                            if snap.percent - last_pct >= 1.0 or snap.percent >= 99.5:
+                                last_pct = snap.percent
+                                self._events.put(("progress", (idx, total, audio_path.name, snap)))
+
+                        result = engine.transcribe(audio_path, on_progress=_on_prog)
+                        if getattr(engine, "last_selection", None) is not None:
+                            sel = engine.last_selection
+                            self._events.put(("log", f"  메모리 기반 선택: {sel.selected_model} ({sel.reason})"))
+                        for wmsg in result.warnings:
+                            self._events.put(("log", f"  경고: {wmsg}"))
+                        fmt = FormatOptions()
+                        md_path.write_text(render_markdown(result, options=fmt), encoding="utf-8")
+                        json_path.write_text(
+                            dump_json(render_json_document(result, options=fmt)),
+                            encoding="utf-8",
+                        )
                         last_md = md_path
-                        continue
+                        last_json = json_path
+                        last_meta = result.to_metadata_dict()
+                        self._events.put(("file_done", (idx, total, last_meta, md_path, json_path)))
 
-                    info = probe_audio(audio_path)
-                    tracker = ProgressTracker(
-                        info.duration_seconds, model, self._monitor, engine_name=engine_name
-                    )
-                    est = tracker.initial_estimate()
-                    self._events.put(
-                        ("init", (idx, total, audio_path, info, est, engine_name, model, lang_raw, offline))
-                    )
-
-                    last_pct = -1.0
-
-                    def _on_prog(pos: float, dur: float, segs: int) -> None:
-                        nonlocal last_pct
-                        snap = tracker.update(pos, segs)
-                        if snap.percent - last_pct >= 1.0 or snap.percent >= 99.5:
-                            last_pct = snap.percent
-                            self._events.put(("progress", (idx, total, audio_path.name, snap)))
-
-                    result = engine.transcribe(audio_path, on_progress=_on_prog)
-                    fmt = FormatOptions()
-                    md_path.write_text(render_markdown(result, options=fmt), encoding="utf-8")
-                    json_path.write_text(
-                        dump_json(render_json_document(result, options=fmt)),
-                        encoding="utf-8",
-                    )
-                    last_md = md_path
-                    last_json = json_path
-                    last_meta = result.to_metadata_dict()
-                    self._events.put(("file_done", (idx, total, last_meta, md_path, json_path)))
-
-                self._events.put(("all_done", (total, last_meta, last_md, last_json)))
+                    self._events.put(("all_done", (total, last_meta, last_md, last_json)))
+                finally:
+                    close_fn = getattr(engine, "close", None)
+                    if callable(close_fn):
+                        close_fn()
             except Exception as exc:
                 self._events.put(("error", str(exc)))
 

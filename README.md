@@ -10,7 +10,10 @@ NVIDIA GPU가 없는 일반 **Windows 11 · Intel / AMD · 16GB RAM** 노트북�
 ## 주요 특징
 
 - **완전 오프라인 · 보안 우선**: 최초 1회 모델 다운로드 이후에는 네트워크 요청 0. 녹음 파일과 텍스트가 절대 외부로 나가지 않습니다.
-- **AMD / Intel 내장 GPU 가속 (Vulkan)**: 단일 포터블 Vulkan 빌드로 AMD Radeon(780M 등)과 Intel(Iris Xe / Core 7 150U / Arc)에서 CPU 대비 **3~4배 빠르게** 변환합니다. (미지원 PC는 CPU 자동 폴백)
+- **Cohere Transcribe 2.0 기본 탑재 (CrispASR Vulkan / CPU)**:
+  - AMD Radeon(780M 등)·Intel(Iris Xe / Arc) 내장 GPU에서 **18~35배속**, GPU가 없는 일반 CPU에서도 **7~24배속**으로 변환합니다.
+  - 실행 직전 가용 RAM을 자동 확인해 기본 모델(`cohere-2`)을 **고품질 `Q8_0`(모델 2.3GB · 실사용 ~3~4GB)**과 **16GB 저메모리 `Q5_K`(모델 1.5GB · 실사용 ~2~3GB)** 중 적합한 쪽으로 자동 선택합니다(초경량 `cohere-2-nano`, 레거시 `whisper-cpp` / `faster-whisper`도 선택 가능).
+  - `crispasr.dll` 세션 기반 35초 무음 지점 청킹으로 **실시간 진행률(%) · 남은 시간 · 완료 예상 시각(ETA)**을 매 청크마다 갱신합니다.
 - **초간편 GUI (`sorimd gui`)**:
   - **5초 마이크 점검 & 다시 듣기**: 음량(dBFS), 찢어짐(클리핑), OS AI 잡음제거(개인 모드) 자동 진단 + Windows/macOS/Linux 설정 가이드
   - **사고 방지 녹음**: 실시간 dBFS 미터, 일시정지/이어서 녹음, 종료 확인 창
@@ -23,7 +26,7 @@ NVIDIA GPU가 없는 일반 **Windows 11 · Intel / AMD · 16GB RAM** 노트북�
 
 ---
 
-## 일반 사용자 설치 & 시작하기 (3단계)
+## 일반 사용자 설치 & 시작하기 (3단계 · Windows 11 x64 기준)
 
 ### 1단계. `uv` 설치 (이미 있으면 생략)
 Windows PowerShell에서 아래 명령을 한 번 실행합니다.
@@ -31,20 +34,27 @@ Windows PowerShell에서 아래 명령을 한 번 실행합니다.
 ```powershell
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
-*(설치 후 PowerShell 창을 새로 열어주세요.)*
+*(설치 후 PowerShell 창을 새로 열거나, 현재 세션에서 `$env:Path += ";$env:USERPROFILE\.local\bin"`으로 PATH를 갱신하세요.)*
 
-### 2단계. `sorimd` 설치 & GPU/한국어 모델 초기 셋업 (최초 1회)
+### 2단계. `sorimd` 설치 & 기본 Cohere Transcribe 2 런타임/모델 셋업 (최초 1회)
 ```powershell
-# 1) sorimd 설치 (GitHub 저장소 주소로 교체)
-uv tool install git+https://github.com/redjade/sorimd.git
+# 1) sorimd 설치 (Python 3.13 자동 준비)
+uv tool install --python 3.13 git+https://github.com/redjade/sorimd.git
+#    (PC에 git이 없다면 zip 주소로 바로 설치 가능)
+# uv tool install --python 3.13 https://github.com/redjade/sorimd/archive/refs/heads/main.zip
 
-# 2) AMD/Intel Vulkan GPU 런타임 + 기본 한국어 모델(large-v3-turbo) 다운로드
-sorimd setup-vulkan
+# 2) 기본 Cohere Transcribe 2 런타임(Vulkan GPU/CPU 자동 선택) + 모델 다운로드 (Windows x64)
+#    ※ 모델 크기 1.5~2.3GB (네트워크에 따라 1~5분 소요)
+sorimd setup-crispasr
+
+# (선택) 16GB/32GB PC에서 오프라인 RAM 자동 전환(Q8_0 <-> Q5_K)을 쓰려면 두 모델 모두 캐시 (~3.8GB):
+# sorimd setup-crispasr --both-quant
 
 # 3) 설치 상태 확인
 sorimd doctor
 ```
-> GPU 가속 없이 CPU 전용으로만 쓰려면 2번 대신 `sorimd models pull large-v3-turbo`를 실행하면 됩니다.
+> - **OS 지원 참고**: `sorimd setup-crispasr` 및 `setup-vulkan`은 현재 **Windows 11 (x64)** 자동 설치를 지원합니다. macOS/Linux에서는 `sorimd models pull large-v3-turbo --engine faster-whisper` 후 `--model large-v3-turbo`로 사용하거나, OS용 CrispASR 공유 라이브러리를 별도 준비해 `--crispasr-lib <경로>`로 지정하세요.
+> - 레거시 Whisper 엔진(`whisper-cpp` Vulkan 또는 `faster-whisper`)을 쓰려면 `sorimd setup-vulkan` 또는 `sorimd models pull large-v3-turbo --engine faster-whisper`를 실행하면 됩니다.
 
 ### 3단계. 바로 사용하기
 
@@ -59,11 +69,15 @@ sorimd gui
 
 #### CLI로 기존 녹음 파일 빠르게 변환
 ```powershell
-# 기본 변환 (Vulkan GPU 자동 선택 · 완전 오프라인 · .transcript.md + .transcript.json 생성)
+# 기본 변환 (Cohere Transcribe 2 · RAM 자동 Q8_0/Q5_K · 완전 오프라인 · .transcript.md + .transcript.json 생성)
 sorimd transcribe "meeting.m4a"
 
 # 여러 파일 순차 변환 + 저장 폴더 & 용어집 지정
 sorimd transcribe rec1.m4a rec2.m4a -o ".\transcripts" --glossary-file ".\glossary.txt"
+
+# 16GB 저메모리(Q5_K) 또는 초고속 Nano(450M) 명시 지정
+sorimd transcribe "meeting.m4a" --model cohere-2-q5_k
+sorimd transcribe "meeting.m4a" --model cohere-2-nano
 
 # 변환 전 녹음 길이 & 예상 소요 시간만 미리 확인
 sorimd probe "meeting.m4a"
@@ -71,18 +85,43 @@ sorimd probe "meeting.m4a"
 
 ### 업데이트하기
 ```powershell
-uv tool upgrade sorimd
+# 최신 커밋 강제 반영 (GitHub main 기준 권장)
+uv tool install --reinstall --python 3.13 git+https://github.com/redjade/sorimd.git
 ```
 
 ---
 
 ## AI 에이전트 / LLM 자동화 연동
 
-`sorimd`는 Claude Code · Codex · Antigravity 같은 AI 에이전트가 `--help`만 읽고 바로 호출할 수 있도록 설계되었습니다.
+`sorimd`는 Claude Code · Codex · Antigravity 같은 AI 에이전트가 이 문서와 `--help`만 읽고 **설치 → 검증 → 변환 → 결과 읽기**까지 무인으로 수행할 수 있도록 설계되었습니다.
 
+### 에이전트용 원스톱 설치·검증·실행 순서 (Windows x64)
+```powershell
+# 0) uv가 없다면 설치 후 현재 세션 PATH 즉시 갱신
+# powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+# $env:Path += ";$env:USERPROFILE\.local\bin"
+
+# 1) sorimd 설치 (git 미설치 PC는 archive/refs/heads/main.zip 사용)
+uv tool install --python 3.13 git+https://github.com/redjade/sorimd.git
+uv tool update-shell
+
+# 2) 런타임 + 기본 모델 다운로드 (1.5~2.3GB, 타임아웃 5분 이상 권장)
+sorimd setup-crispasr --json
+
+# 3) 오프라인 준비 확인 -> JSON에서 engines.crispasr.offline_ready == true 확인
+sorimd doctor --json
+
+# 4) (선택) 녹음 길이 및 예상 소요 시간 확인
+sorimd probe "meeting.m4a" --json
+
+# 5) 변환 실행 -> stdout JSON의 results[0].markdown_path 파일을 읽어 후처리
+sorimd transcribe "meeting.m4a"
+```
+
+### 입출력 · 종료 코드 계약
 - `sorimd transcribe`는 **기본 오프라인**이며 항상 `.transcript.md`와 `.transcript.json`을 저장합니다.
 - **`stdout`에는 순수 JSON 실행 요약만**, 진행률(경과·남은 시간·완료 예상 시각·CPU/RAM)과 로그는 모두 **`stderr`로** 출력됩니다.
-- 종료 코드: `0`(성공/스킵), `1`(실행 오류), `2`(인자/파일 오류), `3`(모델 미캐시 — `sorimd setup-vulkan` 또는 `--online` 필요).
+- 종료 코드: `0`(성공/스킵), `1`(실행 오류), `2`(인자/파일 오류), `3`(모델 미캐시 — `sorimd setup-crispasr` 또는 `--online` 필요).
 
 ---
 

@@ -28,11 +28,12 @@ uv run pytest -v
 로컬에서 실제 STT 추론까지 테스트하려면 모델 캐시를 한 번 받아둡니다:
 
 ```powershell
-# AMD/Intel Vulkan GPU 테스트용 (whisper-cli.exe + ggml-large-v3-turbo-q8_0.bin + Silero VAD)
-uv run sorimd setup-vulkan
+# 기본 Cohere Transcribe 2 테스트용 (CrispASR Vulkan/CPU + Q8_0/Q5_K GGUF)
+uv run sorimd setup-crispasr --both-quant
 
-# (선택) CPU 백업 엔진(faster-whisper) 테스트용
-uv run sorimd models pull large-v3-turbo
+# (선택) 레거시 Whisper 백엔드 테스트용
+uv run sorimd setup-vulkan
+uv run sorimd models pull large-v3-turbo --engine faster-whisper
 ```
 
 ---
@@ -96,16 +97,19 @@ sorimd/
 │   ├── audio.py              # PyAV 기반 .m4a 프로빙 및 16kHz 디코딩 (무설치 ffmpeg)
 │   ├── formatter.py          # YAML frontmatter + 침묵 기반 시간대 마크다운/JSON 렌더러
 │   ├── telemetry.py          # 초기/실시간 ETA 계산 및 psutil CPU/RAM 모니터링
-│   ├── models.py             # 데이터 모델 및 CTranslate2/GGML/VAD 로컬 캐시 관리
-│   ├── vulkan.py             # vulkaninfo 감지 및 SHA-256 검증 Vulkan 바이너리 설치
+│   ├── models.py             # 데이터 모델 및 GGUF/GGML/CTranslate2 로컬 캐시 · RAM 자동 모델 선택
+│   ├── crispasr_runtime.py   # SHA-256 검증 CrispASR(Vulkan/CPU) 런타임 설치 및 DLL 탐색
+│   ├── vulkan.py             # vulkaninfo 감지 및 SHA-256 검증 whisper.cpp Vulkan 설치
 │   ├── doctor.py             # 시스템/GPU/캐시 종합 진단
 │   └── engines/
 │       ├── base.py           # STTEngine 프로토콜, TranscribeConfig, 커스텀 예외
 │       ├── __init__.py       # 엔진 레지스트리 및 auto 선택(resolve_engine_name)
-│       ├── faster_whisper.py # CTranslate2 CPU int8 + Silero VAD 백엔드
-│       └── whisper_cpp.py    # whisper.cpp Vulkan AMD/Intel GPU + 실시간 progress 백엔드
+│       ├── crispasr.py       # 기본 Cohere Transcribe 2.0 (crispasr.dll 세션 + 35s 청킹 + 10ms 단어 분할)
+│       ├── whisper_cpp.py    # 레거시 whisper.cpp Vulkan AMD/Intel GPU 백엔드
+│       └── faster_whisper.py # 레거시 CTranslate2 CPU int8 + Silero VAD 백엔드
 └── tests/
     ├── test_audio.py         # 합성 .m4a 생성, 프로빙, 16kHz 디코딩
+    ├── test_crispasr.py      # RAM 자동 모델 선택, 35s 무음 청킹, 반복 루프 가드, 단어->세그먼트 분할
     ├── test_formatter.py     # 침묵 기반 문단 분리, 마커, Markdown/JSON 렌더링
     ├── test_cli.py           # --help 계약, doctor/models/probe/transcribe, 종료 코드 3
     ├── test_telemetry.py     # 초기/실시간 ETA, 리소스, .m4a 인코딩

@@ -8,14 +8,14 @@
 
 > 아래 예시는 `sorimd` 프로젝트 폴더 기준입니다. (`uv tool install --editable .` 등록 시 앞의 `uv run ` 생략 가능)
 
-### ① 회의/강의 `.m4a` 1개 변환 (Vulkan GPU · 오프라인 자동 기본)
+### ① 회의/강의 `.m4a` 1개 변환 (Cohere Transcribe 2 · 오프라인 자동 기본)
 ```powershell
 uv run sorimd transcribe "C:\recordings\meeting.m4a" `
   -o ".\transcripts" `
   --glossary-file ".\glossary.txt"
 ```
-* `--engine` 기본값이 `auto`, 네트워크 기본값이 `--offline`이므로 `setup-vulkan`이 완료된 PC에서는 별도 옵션 없이 **자동으로 `whisper-cpp`(Vulkan GPU) + 완전 오프라인(HTTP 0)**으로 실행됩니다. (미설치 PC는 `faster-whisper` CPU 자동 폴백)
-* **출력**: 별도 옵션 없이 지정한 폴더에 `meeting.transcript.md`(LLM 요약 입력용)와 `meeting.transcript.json`(튜닝·세그먼트 원본)이 **기본으로 함께 생성**되고, `stdout`에 실행 요약 JSON이 출력됩니다.
+* `--engine` 기본값이 `auto`, `--model` 기본값이 `cohere-2`, 네트워크 기본값이 `--offline`입니다. `setup-crispasr`이 완료된 PC에서는 실행 직전 가용 RAM을 확인해 **고품질 `cohere-2-q8_0`(~4.4GB)** 또는 **저메모리 `cohere-2-q5_k`(~2.9GB)**를 자동 선택하고, Vulkan GPU(미지원 시 CPU) + 완전 오프라인(HTTP 0)으로 실행합니다.
+* **출력**: 별도 옵션 없이 지정한 폴더에 `meeting.transcript.md`(LLM 요약 입력용)와 `meeting.transcript.json`(세그먼트·타임스탬프 원본)이 **기본으로 함께 생성**되고, `stdout`에 실행 요약 JSON이 출력됩니다.
 * `-o`를 생략하면 입력 `.m4a` 파일과 **같은 폴더**에 저장됩니다.
 
 ### ② 녹음 파일 2~3개 한 번에 순차 변환 (16GB RAM 안전)
@@ -49,9 +49,19 @@ uv run sorimd probe "C:\recordings\meeting.m4a"
 uv run sorimd transcribe "meeting.m4a" --layout segments
 ```
 
-### ⑥ Vulkan 없이 CPU 모드로 실행할 때 (`faster-whisper`)
+### ⑥ 저메모리 · 초고속 · CPU · 레거시 Whisper 모드 선택
 ```powershell
-uv run sorimd transcribe "meeting.m4a" --engine faster-whisper
+# 16GB 저메모리 2B Q5_K 명시 지정
+uv run sorimd transcribe "meeting.m4a" --model cohere-2-q5_k
+
+# 초고속·초경량 450M Nano (504MB, 24~35배속)
+uv run sorimd transcribe "meeting.m4a" --model cohere-2-nano
+
+# Vulkan GPU 없이 CPU로 실행 (Cohere 2 CPU도 7~24배속)
+uv run sorimd transcribe "meeting.m4a" --no-gpu
+
+# 레거시 Whisper 모델 사용 시
+uv run sorimd transcribe "meeting.m4a" --model large-v3-turbo
 ```
 
 ---
@@ -84,16 +94,19 @@ uv run sorimd transcribe "meeting.m4a" --engine faster-whisper
 
 | 옵션 | 기본값 | 설명 |
 |---|---|---|
-| `-e, --engine` | `auto` | `auto`(Vulkan 준비 시 `whisper-cpp` 자동 선택, 아니면 `faster-whisper`), 또는 명시 지정 |
-| `-m, --model` | `large-v3-turbo` | 한국어 기본 추천 (`whisper-cpp` 경량 옵션: `large-v3-turbo-q5_0`) |
+| `-e, --engine` | `auto` | `auto`(`cohere-2*`는 `crispasr`, Whisper 모델은 `whisper-cpp`/`faster-whisper`), 또는 명시 지정 |
+| `-m, --model` | `cohere-2` | 기본 `cohere-2`(실행 직전 RAM 체크로 `Q8_0`/`Q5_K` 자동 선택), `cohere-2-q8_0`, `cohere-2-q5_k`, `cohere-2-nano`, 레거시 `large-v3-turbo` 등 |
 | `-l, --language` | `ko` | 한국어 고정 (자동 감지는 `auto`) |
 | `-o, --output-dir` | 입력 파일 폴더 | 결과 `.transcript.md`/`.json` 저장 폴더 |
 | `--glossary-file` | 없음 | 용어집 `.txt` (한 줄에 단어 1개, `#` 주석 무시) |
-| `--prompt` | 없음 | 회의 주제 1줄 힌트 (예: `"주간 제품 기획 회의"`) |
+| `--hotwords-boost` | `1.0` | `[crispasr]` 용어집 logit boost 강도 (반복 루프 방지용 보수 기본값 `1.0`) |
+| `--transcript-mode` | `verbatim` | `[crispasr]` `verbatim`(원문 유지) 또는 `clean`(영어 필러 등 정리) |
+| `--prompt` | 없음 | `[whisper 계열]` 회의 주제 1줄 힌트 *(Cohere 2에서는 미지원 경고 출력)* |
 | `--layout` | `paragraphs` | `paragraphs`(시간대 문단), `segments`(발화 줄 단위), `plain`(타임스탬프 없음) |
 | `--paragraph-gap` | `2.5` | 새 시간대 문단을 여는 침묵 간격(초) |
 | `--silence-marker-sec` | `8.0` | `*(침묵 N초)*` 표시 기준(초, `0`이면 비활성화) |
-| `--beam-size` | `5` | `2`~`3`으로 낮추면 CPU 속도 20~35% 향상 |
+| `--no-gpu` | `False` | `[crispasr / whisper-cpp]` Vulkan GPU 대신 CPU 강제 사용 |
+| `--beam-size` | `5` | `[whisper 계열]` `2`~`3`으로 낮추면 CPU 속도 20~35% 향상 |
 | `--offline / --online` | `--offline` | 기본 완전 오프라인(네트워크 요청 0, 미캐시 시 종료 코드 `3`). 자동 다운로드 허용 시 `--online` |
 | `--skip-existing / --overwrite` | `--skip-existing` | 기존 결과 파일 유지 vs 덮어쓰기 |
 
@@ -103,4 +116,4 @@ uv run sorimd transcribe "meeting.m4a" --engine faster-whisper
 
 * 에이전트가 `sorimd --help`와 `sorimd transcribe --help`만 읽고 바로 호출할 수 있게 설계되어 있습니다.
 * `sorimd transcribe`는 **기본 오프라인**이며 **항상 `.transcript.md` + `.transcript.json`을 저장**합니다. **`stdout`에는 단일 JSON 실행 요약만**, 진행률과 로그는 모두 **`stderr`로** 분리됩니다. (조회 명령 `doctor`, `models`, `probe`는 `--json` 옵션 지원)
-* 종료 코드: `0`(성공/스킵), `1`(실행 오류), `2`(인자/파일 오류), `3`(모델 미캐시 — `setup-vulkan` / `models pull` 또는 `--online` 필요).
+* 종료 코드: `0`(성공/스킵), `1`(실행 오류), `2`(인자/파일 오류), `3`(모델 미캐시 — `setup-crispasr` / `models pull` 또는 `--online` 필요).

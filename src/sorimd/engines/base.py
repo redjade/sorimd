@@ -43,6 +43,12 @@ class TranscribeConfig:
     whisper_cpp_vad_model: Path | None = None
     whisper_cpp_no_gpu: bool = False
 
+    # Optional CrispASR (Cohere Transcribe 2.0) settings
+    crispasr_lib: Path | None = None
+    crispasr_no_gpu: bool = False
+    transcript_mode: str = "verbatim"  # "verbatim" or "clean"
+    crispasr_hotwords_boost: float = 1.0
+
 
 class STTEngine(Protocol):
     """Protocol implemented by every pluggable STT backend."""
