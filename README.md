@@ -86,7 +86,10 @@ sorimd probe "meeting.m4a"
 ### 업데이트하기
 ```powershell
 # 최신 커밋 강제 반영 (GitHub main 기준 권장)
-uv tool install --reinstall --python 3.13 git+https://github.com/redjade/sorimd.git
+uv tool install --force --reinstall --python 3.13 git+https://github.com/redjade/sorimd.git
+
+# (PC에 git이 없다면 main.zip 주소로 바로 업데이트 가능 — --reinstall이 최신 캐시 갱신 포함)
+uv tool install --force --reinstall --python 3.13 https://github.com/redjade/sorimd/archive/refs/heads/main.zip
 ```
 
 ---
