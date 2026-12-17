@@ -35,15 +35,20 @@ from sorimd.gui_prefs import (
     save_gui_prefs,
 )
 from sorimd.models import DEFAULT_MODEL, format_hms
+from sorimd.power import ThreadSleepGuard, prevent_system_sleep
 from sorimd.recorder import (
     MIN_DB,
+    WAV_PART_SUFFIX,
     AudioMeterSnapshot,
     AudioPlayer,
     AudioRecorder,
     InputDeviceInfo,
     MicCheckResult,
     analyze_mic_samples,
+    encode_wav_to_m4a,
+    find_unfinished_recordings,
     list_input_devices,
+    recover_unfinished_recording,
 )
 from sorimd.telemetry import (
     ProgressTracker,
@@ -683,11 +688,13 @@ class SorimdApp:
         self._monitor = ResourceMonitor()
         self._player = AudioPlayer()
         self._recorder: AudioRecorder | None = None
+        self._sleep_guard = ThreadSleepGuard()
         self._devices: list[InputDeviceInfo] = []
         self._recordings: list[dict[str, Any]] = []
         self._queued_files: list[Path] = []
         self._last_md_path: Path | None = None
         self._is_transcribing = False
+        self._is_saving = False
         self._log_expanded = False
         self._threads = default_cpu_threads()
         vk_devs = detect_vulkan_devices()
@@ -733,6 +740,7 @@ class SorimdApp:
         self.root.after(150, self._poll_events)
         self.root.after(100, self._poll_audio_meter)
         self.root.after(800, self._poll_resources)
+        self.root.after(450, self._check_unfinished_recordings)
 
     def _effective_engine(self) -> str:
         return resolve_engine_name(self.engine_var.get(), self.model_var.get())
@@ -1265,21 +1273,73 @@ class SorimdApp:
             return
         self._begin_transcription(list(self._queued_files), overwrite=True)
 
-    # --- Accident-proof Recording ---
+    # --- Accident-proof Streaming Recording & Crash Recovery ---
+
+    def _check_unfinished_recordings(self) -> None:
+        out_dir = Path(self.out_dir_var.get() or ".").expanduser().resolve()
+        active_part = self._recorder.part_path if self._recorder is not None else None
+        parts = find_unfinished_recordings(out_dir, exclude=active_part)
+        if not parts:
+            return
+
+        names_preview = "\n".join(f"• {p.name}" for p in parts[:5])
+        if len(parts) > 5:
+            names_preview += f"\n… 외 {len(parts) - 5}개"
+        ok = messagebox.askyesno(
+            "미완료 녹음 복구",
+            f"이전 비정상 종료로 저장되지 않은 녹음 {len(parts)}건이 발견되었습니다:\n\n"
+            f"{names_preview}\n\n"
+            "지금 표준 .m4a 파일로 복구할까요?",
+            default=messagebox.YES,
+            parent=self.root,
+        )
+        if not ok:
+            return
+
+        self._is_saving = True
+        self._set_controls_busy(True)
+        self.progress_var.set(0.0)
+        self.status_var.set(f"미완료 녹음 {len(parts)}건 복구 중...")
+        self._append_log(f"미완료 녹음 복구 시작 ({len(parts)}건)...")
+
+        def _recover_worker() -> None:
+            recovered: list[tuple[Path, float]] = []
+            errors: list[str] = []
+            with prevent_system_sleep():
+                for idx, part in enumerate(parts, start=1):
+                    try:
+                        saved, dur = recover_unfinished_recording(part)
+                        recovered.append((saved, dur))
+                        self._events.put(
+                            ("save_progress", (saved.name, (idx / float(len(parts))) * 100.0))
+                        )
+                    except Exception as exc:
+                        errors.append(f"{part.name}: {exc}")
+            self._events.put(("recover_done", (recovered, errors)))
+
+        threading.Thread(target=_recover_worker, daemon=True).start()
 
     def _start_recording(self) -> None:
-        if self._is_transcribing:
-            messagebox.showinfo("진행 중", "현재 STT 변환이 진행 중입니다.")
+        if self._is_transcribing or self._is_saving:
+            messagebox.showinfo("진행 중", "현재 저장 또는 STT 변환이 진행 중입니다.")
             return
         self._player.stop()
+        out_dir = Path(self.out_dir_var.get() or ".").expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        part_path = out_dir / f"{stamp}_recording{WAV_PART_SUFFIX}"
         try:
-            self._recorder = AudioRecorder(device_index=self._selected_device_index())
+            self._recorder = AudioRecorder(
+                device_index=self._selected_device_index(),
+                part_path=part_path,
+            )
             self._recorder.start()
         except Exception as exc:
             self._recorder = None
             messagebox.showerror("녹음 오류", f"마이크 녹음을 시작할 수 없습니다:\n{exc}")
             return
 
+        self._sleep_guard.acquire()
         self.rec_start_btn.configure(state=tk.DISABLED)
         self.rec_pause_btn.configure(state=tk.NORMAL, text="⏸ 일시정지")
         self.rec_stop_btn.configure(state=tk.NORMAL)
@@ -1287,9 +1347,10 @@ class SorimdApp:
         self.rec_state_var.set("● 녹음 중")
         self.rec_state_lbl.configure(foreground="#dc2626")
         self.clip_warn_var.set("")
-        self.status_var.set("회의 녹음 중...")
+        self.status_var.set("회의 녹음 중... (실시간 디스크 저장 · 절전 방지 ON)")
         self._append_log(
-            f"녹음 시작 (마이크={self.device_var.get()}, {self._recorder.sample_rate}Hz)"
+            f"녹음 시작 (마이크={self.device_var.get()}, {self._recorder.sample_rate}Hz, "
+            f"실시간 저장={part_path.name}, 절전 방지 ON)"
         )
 
     def _toggle_pause(self) -> None:
@@ -1324,17 +1385,15 @@ class SorimdApp:
             if not ok:
                 return
 
-        out_dir = Path(self.out_dir_var.get() or ".").expanduser().resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        m4a_path = out_dir / f"{stamp}_recording.m4a"
+        recorder = self._recorder
         try:
-            saved = self._recorder.stop_and_save_m4a(m4a_path)
+            wav_part, _sr, _samples = recorder.stop_and_finalize_wav()
         except Exception as exc:
             messagebox.showerror("저장 오류", str(exc))
-            saved = None
+            wav_part = None
         finally:
             self._recorder = None
+            self._sleep_guard.release()
             self.rec_start_btn.configure(state=tk.NORMAL)
             self.rec_pause_btn.configure(state=tk.DISABLED, text="⏸ 일시정지")
             self.rec_stop_btn.configure(state=tk.DISABLED)
@@ -1346,16 +1405,45 @@ class SorimdApp:
             self.clip_warn_var.set("")
             self.vu_meter.reset()
 
-        if saved is None:
+        if wav_part is None:
             return
 
-        self._append_log(f"녹음 저장 완료: {saved}")
-        self._refresh_recording_list()
+        stem = (
+            wav_part.name[: -len(WAV_PART_SUFFIX)]
+            if wav_part.name.lower().endswith(WAV_PART_SUFFIX)
+            else wav_part.stem
+        )
+        m4a_path = wav_part.with_name(f"{stem}.m4a")
+        auto_stt = self.auto_stt_var.get()
 
-        if self.auto_stt_var.get():
-            self._begin_transcription([saved], overwrite=True)
-        else:
-            self.status_var.set(f"녹음 저장 완료: {saved.name}")
+        self._is_saving = True
+        self._set_controls_busy(True)
+        self.progress_var.set(0.0)
+        self.status_var.set(f"녹음 파일 저장 중 (.m4a 인코딩): {m4a_path.name}")
+        self._append_log(f"녹음 종료 -> 백그라운드 .m4a 인코딩 시작 ({m4a_path.name})")
+
+        def _save_worker() -> None:
+            try:
+                last_pct = -5.0
+
+                def _on_enc_prog(pct: float) -> None:
+                    nonlocal last_pct
+                    if pct - last_pct >= 2.0 or pct >= 99.5:
+                        last_pct = pct
+                        self._events.put(("save_progress", (m4a_path.name, pct)))
+
+                with prevent_system_sleep():
+                    saved = encode_wav_to_m4a(
+                        wav_part,
+                        m4a_path,
+                        on_progress=_on_enc_prog,
+                        remove_source=True,
+                    )
+                self._events.put(("save_done", (saved, auto_stt)))
+            except Exception as exc:
+                self._events.put(("save_error", (wav_part, str(exc))))
+
+        threading.Thread(target=_save_worker, daemon=True).start()
 
     # --- STT Worker ---
 
@@ -1413,62 +1501,63 @@ class SorimdApp:
                     offline=offline,
                 )
                 engine = create_engine(engine_name, config)
-                try:
-                    total = len(audio_paths)
-                    last_md: Path | None = None
-                    last_json: Path | None = None
-                    last_meta: dict[str, Any] = {}
+                with prevent_system_sleep():
+                    try:
+                        total = len(audio_paths)
+                        last_md: Path | None = None
+                        last_json: Path | None = None
+                        last_meta: dict[str, Any] = {}
 
-                    for idx, audio_path in enumerate(audio_paths, start=1):
-                        target_dir = audio_path.parent if audio_path.parent == out_dir else out_dir
-                        md_path = target_dir / f"{audio_path.stem}.transcript.md"
-                        json_path = target_dir / f"{audio_path.stem}.transcript.json"
+                        for idx, audio_path in enumerate(audio_paths, start=1):
+                            target_dir = audio_path.parent if audio_path.parent == out_dir else out_dir
+                            md_path = target_dir / f"{audio_path.stem}.transcript.md"
+                            json_path = target_dir / f"{audio_path.stem}.transcript.json"
 
-                        if not overwrite and md_path.is_file():
-                            self._events.put(("log", f"[{idx}/{total}] 이미 존재해 스킵: {md_path.name}"))
+                            if not overwrite and md_path.is_file():
+                                self._events.put(("log", f"[{idx}/{total}] 이미 존재해 스킵: {md_path.name}"))
+                                last_md = md_path
+                                continue
+
+                            info = probe_audio(audio_path)
+                            tracker = ProgressTracker(
+                                info.duration_seconds, model, self._monitor, engine_name=engine_name
+                            )
+                            est = tracker.initial_estimate()
+                            self._events.put(
+                                ("init", (idx, total, audio_path, info, est, engine_name, model, lang_raw, offline))
+                            )
+
+                            last_pct = -1.0
+
+                            def _on_prog(pos: float, dur: float, segs: int) -> None:
+                                nonlocal last_pct
+                                snap = tracker.update(pos, segs)
+                                if snap.percent - last_pct >= 1.0 or snap.percent >= 99.5:
+                                    last_pct = snap.percent
+                                    self._events.put(("progress", (idx, total, audio_path.name, snap)))
+
+                            result = engine.transcribe(audio_path, on_progress=_on_prog)
+                            if getattr(engine, "last_selection", None) is not None:
+                                sel = engine.last_selection
+                                self._events.put(("log", f"  메모리 기반 선택: {sel.selected_model} ({sel.reason})"))
+                            for wmsg in result.warnings:
+                                self._events.put(("log", f"  경고: {wmsg}"))
+                            fmt = FormatOptions()
+                            md_path.write_text(render_markdown(result, options=fmt), encoding="utf-8")
+                            json_path.write_text(
+                                dump_json(render_json_document(result, options=fmt)),
+                                encoding="utf-8",
+                            )
                             last_md = md_path
-                            continue
+                            last_json = json_path
+                            last_meta = result.to_metadata_dict()
+                            self._events.put(("file_done", (idx, total, last_meta, md_path, json_path)))
 
-                        info = probe_audio(audio_path)
-                        tracker = ProgressTracker(
-                            info.duration_seconds, model, self._monitor, engine_name=engine_name
-                        )
-                        est = tracker.initial_estimate()
-                        self._events.put(
-                            ("init", (idx, total, audio_path, info, est, engine_name, model, lang_raw, offline))
-                        )
-
-                        last_pct = -1.0
-
-                        def _on_prog(pos: float, dur: float, segs: int) -> None:
-                            nonlocal last_pct
-                            snap = tracker.update(pos, segs)
-                            if snap.percent - last_pct >= 1.0 or snap.percent >= 99.5:
-                                last_pct = snap.percent
-                                self._events.put(("progress", (idx, total, audio_path.name, snap)))
-
-                        result = engine.transcribe(audio_path, on_progress=_on_prog)
-                        if getattr(engine, "last_selection", None) is not None:
-                            sel = engine.last_selection
-                            self._events.put(("log", f"  메모리 기반 선택: {sel.selected_model} ({sel.reason})"))
-                        for wmsg in result.warnings:
-                            self._events.put(("log", f"  경고: {wmsg}"))
-                        fmt = FormatOptions()
-                        md_path.write_text(render_markdown(result, options=fmt), encoding="utf-8")
-                        json_path.write_text(
-                            dump_json(render_json_document(result, options=fmt)),
-                            encoding="utf-8",
-                        )
-                        last_md = md_path
-                        last_json = json_path
-                        last_meta = result.to_metadata_dict()
-                        self._events.put(("file_done", (idx, total, last_meta, md_path, json_path)))
-
-                    self._events.put(("all_done", (total, last_meta, last_md, last_json)))
-                finally:
-                    close_fn = getattr(engine, "close", None)
-                    if callable(close_fn):
-                        close_fn()
+                        self._events.put(("all_done", (total, last_meta, last_md, last_json)))
+                    finally:
+                        close_fn = getattr(engine, "close", None)
+                        if callable(close_fn):
+                            close_fn()
             except Exception as exc:
                 self._events.put(("error", str(exc)))
 
@@ -1530,6 +1619,57 @@ class SorimdApp:
                         self._last_md_path = md_path
                     self._set_controls_busy(False)
                     self._refresh_recording_list()
+                elif kind == "save_progress":
+                    fname, pct = data
+                    self.progress_var.set(pct)
+                    self.status_var.set(f"녹음 파일 저장 중 (.m4a 인코딩): {fname} ({pct:.0f}%)")
+                elif kind == "save_done":
+                    saved_path, auto_stt = data
+                    self._is_saving = False
+                    self._set_controls_busy(False)
+                    self.progress_var.set(100.0)
+                    self._append_log(f"녹음 저장 완료: {saved_path}")
+                    self._refresh_recording_list()
+                    if auto_stt:
+                        self._begin_transcription([saved_path], overwrite=True)
+                    else:
+                        self.status_var.set(f"녹음 저장 완료: {saved_path.name}")
+                elif kind == "save_error":
+                    wav_part, err_msg = data
+                    self._is_saving = False
+                    self._set_controls_busy(False)
+                    self.status_var.set("녹음 저장 오류")
+                    self._append_log(f"저장 오류 ({wav_part.name} 보존됨): {err_msg}")
+                    messagebox.showerror(
+                        "저장 오류",
+                        f".m4a 변환 중 오류가 발생했습니다:\n{err_msg}\n\n"
+                        f"원본 녹음 데이터는 보존되어 있습니다:\n{wav_part}",
+                        parent=self.root,
+                    )
+                elif kind == "recover_done":
+                    recovered, errors = data
+                    self._is_saving = False
+                    self._set_controls_busy(False)
+                    self.progress_var.set(100.0 if recovered else 0.0)
+                    self._refresh_recording_list()
+                    for saved_p, dur in recovered:
+                        self._append_log(f"복구 완료: {saved_p.name} ({format_hms(dur)})")
+                    for err in errors:
+                        self._append_log(f"복구 실패: {err}")
+                    summary_lines = [f"복구 완료: {len(recovered)}건"]
+                    if errors:
+                        summary_lines.append(f"복구 실패: {len(errors)}건")
+                    self.status_var.set(" · ".join(summary_lines))
+                    messagebox.showinfo(
+                        "녹음 복구 완료",
+                        "\n".join(summary_lines)
+                        + (
+                            "\n\n목록에서 복구된 파일을 바로 재생하거나 STT 변환할 수 있습니다."
+                            if recovered
+                            else ""
+                        ),
+                        parent=self.root,
+                    )
                 elif kind == "error":
                     self._set_controls_busy(False)
                     self.status_var.set("오류 발생")
@@ -1565,6 +1705,13 @@ class SorimdApp:
         _open_path_in_os(target)
 
     def _on_close(self) -> None:
+        if self._is_saving:
+            messagebox.showinfo(
+                "저장 중",
+                "녹음 파일을 .m4a로 저장하는 중입니다. 잠시 후 다시 닫아 주세요.",
+                parent=self.root,
+            )
+            return
         if self._recorder is not None and self._recorder.is_recording:
             ok = messagebox.askyesno(
                 "녹음 중 종료 확인",
@@ -1575,6 +1722,7 @@ class SorimdApp:
             if not ok:
                 return
             self._recorder.abort()
+        self._sleep_guard.release()
         self._player.stop()
         self._persist_prefs()
         self.root.destroy()

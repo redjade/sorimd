@@ -59,6 +59,7 @@ from sorimd.models import (
     pull_model,
     resolve_crispasr_model_for_run,
 )
+from sorimd.power import ThreadSleepGuard
 from sorimd.telemetry import (
     ProgressTracker,
     ResourceMonitor,
@@ -1097,6 +1098,8 @@ def transcribe_cmd(
         )
     _log(f"  Queue    : {total_files} file(s) | {start_res.format_compact()}")
 
+    sleep_guard = ThreadSleepGuard()
+    sleep_guard.acquire()
     try:
         for file_idx, audio_path in enumerate(audio_files, start=1):
             target_dir = output_dir.resolve() if output_dir else audio_path.parent
@@ -1227,6 +1230,7 @@ def transcribe_cmd(
                 )
                 exit_code = EXIT_RUNTIME_ERROR
     finally:
+        sleep_guard.release()
         close_fn = getattr(stt_engine, "close", None)
         if callable(close_fn):
             close_fn()

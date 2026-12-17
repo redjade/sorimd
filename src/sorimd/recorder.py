@@ -1,13 +1,17 @@
-"""Microphone recording (.m4a), dBFS/clipping metering, mic diagnostics, and playback."""
+"""Microphone recording (streaming .wav.part -> .m4a), crash recovery, metering, and playback."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import platform
+import queue
+import struct
 import threading
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
+import wave
 
 import av
 import numpy as np
@@ -17,6 +21,10 @@ from sorimd.audio import decode_to_float32_16k_mono
 
 CLIP_THRESHOLD = 0.95  # ~ -0.45 dBFS
 MIN_DB = -65.0
+WAV_HEADER_SIZE = 44
+WAV_PART_SUFFIX = ".wav.part"
+_WRITER_FLUSH_INTERVAL_SEC = 1.5
+_WRITER_FSYNC_INTERVAL_SEC = 5.0
 
 _MAPPER_PREFIXES = (
     "microsoft 사운드 매퍼",
@@ -130,6 +138,72 @@ def list_input_devices(*, include_all_apis: bool = False) -> list[InputDeviceInf
     return results
 
 
+def _build_pcm16_wav_header(sample_rate: int, data_bytes: int, channels: int = 1) -> bytes:
+    """Build a standard 44-byte RIFF/WAVE header for signed 16-bit little-endian PCM."""
+    bits_per_sample = 16
+    block_align = channels * (bits_per_sample // 8)
+    byte_rate = sample_rate * block_align
+    clamped_data = max(0, min(int(data_bytes), 0xFFFFFFFF - 36))
+    riff_size = 36 + clamped_data
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        riff_size,
+        b"WAVE",
+        b"fmt ",
+        16,  # PCM fmt chunk size
+        1,  # AudioFormat = PCM
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        clamped_data,
+    )
+
+
+def repair_wav_header(wav_path: Path) -> tuple[int, float]:
+    """Patch RIFF/data byte counts in a PCM16 WAV file header to match actual file size.
+
+    Useful after an abrupt crash or power loss while streaming `.wav.part`.
+    Returns `(sample_rate, duration_seconds)`.
+    """
+    resolved = wav_path.expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"WAV file not found: {wav_path}")
+
+    file_size = resolved.stat().st_size
+    if file_size <= WAV_HEADER_SIZE:
+        raise ValueError(f"녹음 파일에 오디오 데이터가 없습니다: {resolved.name}")
+
+    with resolved.open("r+b") as fh:
+        header = fh.read(WAV_HEADER_SIZE)
+        if len(header) < WAV_HEADER_SIZE or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+            raise ValueError(f"유효한 WAV 헤더가 아닙니다: {resolved.name}")
+
+        channels = struct.unpack_from("<H", header, 22)[0] or 1
+        sample_rate = struct.unpack_from("<I", header, 24)[0] or 44100
+        bits_per_sample = struct.unpack_from("<H", header, 34)[0] or 16
+        frame_bytes = max(1, channels * (bits_per_sample // 8))
+
+        raw_data_bytes = file_size - WAV_HEADER_SIZE
+        aligned_data_bytes = raw_data_bytes - (raw_data_bytes % frame_bytes)
+        if aligned_data_bytes <= 0:
+            raise ValueError(f"녹음 파일에 유효한 오디오 샘플이 없습니다: {resolved.name}")
+
+        if aligned_data_bytes != raw_data_bytes:
+            fh.truncate(WAV_HEADER_SIZE + aligned_data_bytes)
+
+        patched = _build_pcm16_wav_header(sample_rate, aligned_data_bytes, channels=channels)
+        fh.seek(0)
+        fh.write(patched)
+        fh.flush()
+
+    duration_sec = aligned_data_bytes / float(frame_bytes * sample_rate)
+    return sample_rate, duration_sec
+
+
 def encode_float32_to_m4a(
     samples: np.ndarray,
     target_path: Path,
@@ -144,28 +218,165 @@ def encode_float32_to_m4a(
         raise ValueError("Cannot save empty audio recording.")
     mono = np.clip(mono, -1.0, 1.0)
 
-    with av.open(str(resolved), mode="w", format="ipod") as container:
-        stream = container.add_stream("aac", rate=sample_rate)
-        stream.layout = "mono"
-        frame_size = 1024
-        pts = 0
-        total = mono.size
+    tmp_path = resolved.with_name(f"{resolved.name}.tmp")
+    try:
+        with av.open(str(tmp_path), mode="w", format="ipod") as container:
+            stream = container.add_stream("aac", rate=sample_rate)
+            stream.layout = "mono"
+            frame_size = 1024
+            pts = 0
+            total = mono.size
 
-        for offset in range(0, total, frame_size):
-            chunk = mono[offset : offset + frame_size]
-            frame = av.AudioFrame.from_ndarray(
-                chunk.reshape(1, -1), format="fltp", layout="mono"
-            )
-            frame.sample_rate = sample_rate
-            frame.pts = pts
-            pts += chunk.size
-            for packet in stream.encode(frame):
+            for offset in range(0, total, frame_size):
+                chunk = mono[offset : offset + frame_size]
+                frame = av.AudioFrame.from_ndarray(
+                    chunk.reshape(1, -1), format="fltp", layout="mono"
+                )
+                frame.sample_rate = sample_rate
+                frame.pts = pts
+                pts += chunk.size
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+
+            for packet in stream.encode(None):
                 container.mux(packet)
-
-        for packet in stream.encode(None):
-            container.mux(packet)
+        tmp_path.replace(resolved)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
     return resolved
+
+
+def encode_wav_to_m4a(
+    wav_path: Path,
+    target_path: Path,
+    *,
+    on_progress: Callable[[float], None] | None = None,
+    remove_source: bool = False,
+) -> Path:
+    """Stream-encode a PCM16 mono WAV file to standard AAC .m4a with constant low RAM.
+
+    Writes atomically via `<target>.tmp` before replacing `<target>`, and only
+    removes `wav_path` (when `remove_source=True`) after the `.m4a` is safely on disk.
+    """
+    src = wav_path.expanduser().resolve()
+    dst = target_path.expanduser().resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    sample_rate, _duration = repair_wav_header(src)
+    tmp_path = dst.with_name(f"{dst.name}.tmp")
+    frame_size = 1024
+    read_block_frames = frame_size * 64  # ~1.5s per read block (~130KB RAM)
+
+    try:
+        with wave.open(str(src), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sr = wf.getframerate() or sample_rate
+            total_frames = wf.getnframes()
+            if total_frames <= 0:
+                raise ValueError("Cannot save empty audio recording.")
+            if sampwidth != 2:
+                raise ValueError(f"Unsupported WAV sample width: {sampwidth * 8}-bit")
+
+            with av.open(str(tmp_path), mode="w", format="ipod") as container:
+                stream = container.add_stream("aac", rate=sr)
+                stream.layout = "mono"
+                pts = 0
+                processed = 0
+
+                while True:
+                    raw = wf.readframes(read_block_frames)
+                    if not raw:
+                        break
+                    pcm16 = np.frombuffer(raw, dtype="<i2")
+                    if n_channels > 1:
+                        pcm16 = pcm16.reshape(-1, n_channels).mean(axis=1).astype(np.int16)
+                    mono = (pcm16.astype(np.float32) / 32768.0).reshape(-1)
+                    block_len = mono.size
+
+                    for offset in range(0, block_len, frame_size):
+                        chunk = mono[offset : offset + frame_size]
+                        frame = av.AudioFrame.from_ndarray(
+                            chunk.reshape(1, -1), format="fltp", layout="mono"
+                        )
+                        frame.sample_rate = sr
+                        frame.pts = pts
+                        pts += chunk.size
+                        for packet in stream.encode(frame):
+                            container.mux(packet)
+
+                    processed += block_len
+                    if on_progress is not None and total_frames > 0:
+                        on_progress(min(100.0, (processed / float(total_frames)) * 100.0))
+
+                for packet in stream.encode(None):
+                    container.mux(packet)
+
+        tmp_path.replace(dst)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    if remove_source:
+        try:
+            src.unlink()
+        except OSError:
+            pass
+
+    if on_progress is not None:
+        on_progress(100.0)
+    return dst
+
+
+def find_unfinished_recordings(
+    directory: Path,
+    *,
+    exclude: Path | None = None,
+) -> list[Path]:
+    """Return orphaned `*.wav.part` files left behind by an abrupt crash or power loss."""
+    folder = directory.expanduser().resolve()
+    if not folder.is_dir():
+        return []
+    excluded = exclude.expanduser().resolve() if exclude is not None else None
+    found: list[Path] = []
+    for cand in sorted(folder.glob(f"*{WAV_PART_SUFFIX}")):
+        resolved = cand.resolve()
+        if excluded is not None and resolved == excluded:
+            continue
+        if resolved.is_file() and resolved.stat().st_size > WAV_HEADER_SIZE:
+            found.append(resolved)
+    return found
+
+
+def recover_unfinished_recording(part_path: Path) -> tuple[Path, float]:
+    """Repair and convert an orphaned `*.wav.part` recording into a standard `.m4a` file."""
+    src = part_path.expanduser().resolve()
+    _, duration_sec = repair_wav_header(src)
+
+    name = src.name
+    if name.lower().endswith(WAV_PART_SUFFIX):
+        stem = name[: -len(WAV_PART_SUFFIX)]
+    else:
+        stem = src.stem
+
+    target = src.with_name(f"{stem}.m4a")
+    counter = 1
+    while target.exists():
+        target = src.with_name(f"{stem}_recovered{counter}.m4a")
+        counter += 1
+
+    saved = encode_wav_to_m4a(src, target, remove_source=True)
+    return saved, duration_sec
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,11 +474,15 @@ def analyze_mic_samples(samples: np.ndarray, sample_rate: int) -> MicCheckResult
     elif clipped_samples >= max(10, int(sample_rate * 0.002)) or peak_db >= -0.5:
         status = "warning"
         headline = "소리가 너무 커서 찢어짐(클리핑)이 발생했습니다."
-        advice.append(f"최대 피크 {peak_db:.1f} dB / 클리핑 {clipped_samples}샘플 감지 — 마이크 입력 볼륨을 10~20% 낮추세요.")
+        advice.append(
+            f"최대 피크 {peak_db:.1f} dB / 클리핑 {clipped_samples}샘플 감지 — 마이크 입력 볼륨을 10~20% 낮추세요."
+        )
     elif speech_p90_db < -46.0:
         status = "warning"
         headline = "입력 음량이 매우 작습니다 (넓은 회의실에서는 인식이 떨어질 수 있음)."
-        advice.append(f"발화 음량 {speech_p90_db:.1f} dB (권장: -45 ~ -10 dB). 마이크 볼륨을 조금 높이거나 화자에 가까이 두세요.")
+        advice.append(
+            f"발화 음량 {speech_p90_db:.1f} dB (권장: -45 ~ -10 dB). 마이크 볼륨을 조금 높이거나 화자에 가까이 두세요."
+        )
     else:
         headline = "마이크 음량이 STT에 적정한 범위입니다."
 
@@ -299,14 +514,23 @@ def analyze_mic_samples(samples: np.ndarray, sample_rate: int) -> MicCheckResult
 
 
 class AudioRecorder:
-    """Thread-safe microphone recorder with pause/resume, dBFS/clipping meter, and .m4a export."""
+    """Thread-safe microphone recorder supporting both in-memory (short tests) and streaming .wav.part disk mode.
+
+    When `part_path` is provided, audio chunks are never accumulated in RAM;
+    instead the non-blocking callback pushes chunks to a queue drained by a
+    dedicated writer thread that flushes PCM16 WAV data to disk continuously
+    for crash/power-loss resilience.
+    """
 
     def __init__(
         self,
         device_index: int | None = None,
         sample_rate: int | None = None,
+        *,
+        part_path: Path | None = None,
     ) -> None:
         self.device_index = device_index
+        self.part_path: Path | None = part_path.expanduser().resolve() if part_path else None
         if sample_rate is None:
             resolved_sr = 44100
             try:
@@ -324,6 +548,11 @@ class AudioRecorder:
 
         self._lock = threading.Lock()
         self._chunks: list[np.ndarray] = []
+        self._write_queue: queue.SimpleQueue[np.ndarray | None] | None = None
+        self._writer_thread: threading.Thread | None = None
+        self._writer_error: Exception | None = None
+        self._written_samples = 0
+
         self._stream: sd.InputStream | None = None
         self._recording = False
         self._paused = False
@@ -343,6 +572,10 @@ class AudioRecorder:
     @property
     def is_paused(self) -> bool:
         return self._paused
+
+    @property
+    def is_streaming_to_disk(self) -> bool:
+        return self.part_path is not None
 
     @property
     def elapsed_seconds(self) -> float:
@@ -386,6 +619,58 @@ class AudioRecorder:
             zone=zone,
         )
 
+    def _writer_loop(
+        self,
+        part_file: Path,
+        q: queue.SimpleQueue[np.ndarray | None],
+        sample_rate: int,
+    ) -> None:
+        """Background thread draining PCM chunks to disk with periodic header flush & fsync."""
+        data_bytes = 0
+        last_flush = time.monotonic()
+        last_fsync = last_flush
+        try:
+            part_file.parent.mkdir(parents=True, exist_ok=True)
+            with part_file.open("w+b") as fh:
+                fh.write(_build_pcm16_wav_header(sample_rate, 0, channels=1))
+                fh.flush()
+
+                def _sync_header(*, do_fsync: bool) -> None:
+                    cur = fh.tell()
+                    fh.seek(0)
+                    fh.write(_build_pcm16_wav_header(sample_rate, data_bytes, channels=1))
+                    fh.seek(cur)
+                    fh.flush()
+                    if do_fsync:
+                        try:
+                            os.fsync(fh.fileno())
+                        except OSError:
+                            pass
+
+                while True:
+                    chunk = q.get()
+                    if chunk is None:
+                        break
+                    if chunk.size == 0:
+                        continue
+                    pcm16 = np.round(np.clip(chunk, -1.0, 1.0) * 32767.0).astype("<i2")
+                    raw = pcm16.tobytes()
+                    fh.write(raw)
+                    data_bytes += len(raw)
+                    self._written_samples += int(pcm16.size)
+
+                    now = time.monotonic()
+                    if now - last_flush >= _WRITER_FLUSH_INTERVAL_SEC:
+                        need_fsync = (now - last_fsync) >= _WRITER_FSYNC_INTERVAL_SEC
+                        _sync_header(do_fsync=need_fsync)
+                        last_flush = now
+                        if need_fsync:
+                            last_fsync = now
+
+                _sync_header(do_fsync=True)
+        except Exception as exc:
+            self._writer_error = exc
+
     def _callback(
         self,
         indata: np.ndarray,
@@ -410,14 +695,20 @@ class AudioRecorder:
             if peak >= CLIP_THRESHOLD:
                 self._clip_count += 1
                 self._last_clip_mono = time.monotonic()
-        with self._lock:
-            self._chunks.append(mono)
+
+        if self._write_queue is not None:
+            self._write_queue.put(mono)
+        else:
+            with self._lock:
+                self._chunks.append(mono)
 
     def start(self) -> None:
         if self._recording:
             return
         with self._lock:
             self._chunks.clear()
+        self._writer_error = None
+        self._written_samples = 0
         self._level_rms = 0.0
         self._rms_db = MIN_DB
         self._peak_db = MIN_DB
@@ -426,16 +717,50 @@ class AudioRecorder:
         self._accumulated_sec = 0.0
         self._paused = False
 
-        self._stream = sd.InputStream(
-            device=self.device_index,
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="float32",
-            callback=self._callback,
-        )
-        self._stream.start()
+        if self.part_path is not None:
+            q: queue.SimpleQueue[np.ndarray | None] = queue.SimpleQueue()
+            self._write_queue = q
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop,
+                args=(self.part_path, q, self.sample_rate),
+                daemon=True,
+                name="sorimd-wav-writer",
+            )
+            self._writer_thread.start()
+        else:
+            self._write_queue = None
+            self._writer_thread = None
+
+        try:
+            self._stream = sd.InputStream(
+                device=self.device_index,
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="float32",
+                callback=self._callback,
+            )
+            self._stream.start()
+        except Exception:
+            self._stop_writer_thread(remove_part=True)
+            raise
+
         self._segment_start_mono = time.monotonic()
         self._recording = True
+
+    def _stop_writer_thread(self, *, remove_part: bool = False) -> None:
+        q = self._write_queue
+        t = self._writer_thread
+        self._write_queue = None
+        self._writer_thread = None
+        if q is not None:
+            q.put(None)
+        if t is not None:
+            t.join(timeout=10.0)
+        if remove_part and self.part_path is not None and self.part_path.exists():
+            try:
+                self.part_path.unlink()
+            except OSError:
+                pass
 
     def pause(self) -> None:
         if not self._recording or self._paused:
@@ -454,6 +779,38 @@ class AudioRecorder:
         self._segment_start_mono = time.monotonic()
         self._paused = False
 
+    def stop_and_finalize_wav(self) -> tuple[Path, int, int]:
+        """Stop streaming capture and flush the `.wav.part` file quickly (<100ms, non-blocking for UI).
+
+        Returns `(part_path, sample_rate, written_samples)`.
+        """
+        if self.part_path is None:
+            raise RuntimeError("stop_and_finalize_wav() requires AudioRecorder(part_path=...).")
+
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+            finally:
+                self._stream.close()
+                self._stream = None
+        self._recording = False
+        self._paused = False
+        self._level_rms = 0.0
+
+        self._stop_writer_thread(remove_part=False)
+
+        if self._writer_error is not None:
+            raise RuntimeError(f"녹음 파일 쓰기 오류: {self._writer_error}") from self._writer_error
+        if self._written_samples <= 0 or not self.part_path.is_file():
+            if self.part_path.exists():
+                try:
+                    self.part_path.unlink()
+                except OSError:
+                    pass
+            raise RuntimeError("녹음된 오디오 데이터가 없습니다. 마이크 연결을 확인해 주세요.")
+
+        return self.part_path, self.sample_rate, self._written_samples
+
     def stop_and_get_samples(self) -> tuple[np.ndarray, int]:
         if self._stream is not None:
             try:
@@ -465,6 +822,17 @@ class AudioRecorder:
         self._paused = False
         self._level_rms = 0.0
 
+        if self.part_path is not None:
+            self._stop_writer_thread(remove_part=False)
+            if self._writer_error is not None:
+                raise RuntimeError(f"녹음 파일 쓰기 오류: {self._writer_error}") from self._writer_error
+            if self._written_samples <= 0 or not self.part_path.is_file():
+                raise RuntimeError("녹음된 오디오 데이터가 없습니다. 마이크 연결을 확인해 주세요.")
+            with wave.open(str(self.part_path), "rb") as wf:
+                raw = wf.readframes(wf.getnframes())
+            pcm16 = np.frombuffer(raw, dtype="<i2")
+            return pcm16.astype(np.float32) / 32768.0, self.sample_rate
+
         with self._lock:
             if not self._chunks:
                 raise RuntimeError("녹음된 오디오 데이터가 없습니다. 마이크 연결을 확인해 주세요.")
@@ -473,7 +841,20 @@ class AudioRecorder:
 
         return merged, self.sample_rate
 
-    def stop_and_save_m4a(self, target_path: Path) -> Path:
+    def stop_and_save_m4a(
+        self,
+        target_path: Path,
+        *,
+        on_progress: Callable[[float], None] | None = None,
+    ) -> Path:
+        if self.part_path is not None:
+            wav_part, _, _ = self.stop_and_finalize_wav()
+            return encode_wav_to_m4a(
+                wav_part,
+                target_path,
+                on_progress=on_progress,
+                remove_source=True,
+            )
         merged, sr = self.stop_and_get_samples()
         return encode_float32_to_m4a(merged, target_path, sample_rate=sr)
 
@@ -489,6 +870,7 @@ class AudioRecorder:
         self._level_rms = 0.0
         self._rms_db = MIN_DB
         self._peak_db = MIN_DB
+        self._stop_writer_thread(remove_part=True)
         with self._lock:
             self._chunks.clear()
 
