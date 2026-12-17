@@ -1,6 +1,6 @@
 [project]
 name = "sorimd"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local offline Korean-focused Speech-to-Text CLI for .m4a recordings (Windows 11 / Intel & AMD / 16GB RAM friendly, LLM & Skill ready)"
 readme = "README.md"
 license = "MIT"
@@ -13,6 +13,7 @@ dependencies = [
     "click>=8.5.1",
     "faster-whisper>=1.2.1",
     "psutil>=7.2.2",
+    "pyaudiowpatch>=0.2.12.7; sys_platform == 'win32'",
     "sounddevice>=0.5.6",
 ]
 

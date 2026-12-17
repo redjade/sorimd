@@ -36,6 +36,8 @@ class GuiPreferences:
     glossary_file: str = ""
     prompt: str = ""
     device_name: str = ""
+    capture_loopback: bool = False
+    loopback_device_name: str = ""
 
     def resolved_output_dir(self) -> Path:
         if self.output_dir.strip():
@@ -61,6 +63,8 @@ def load_gui_prefs(prefs_path: Path | None = None) -> GuiPreferences:
                 "glossary_file",
                 "prompt",
                 "device_name",
+                "capture_loopback",
+                "loopback_device_name",
             ):
                 if field_name in data:
                     setattr(prefs, field_name, data[field_name])

@@ -1,9 +1,10 @@
 # sorimd TODO
 
 ## 남은 할 일
-- [ ] (검토) GUI에 화상회의/PC 출력 소리 직접 녹음(WASAPI Loopback) 옵션 추가
+- (현재 미완료 항목 없음 — 추후 필요 시 추가)
 
 ## 완료됨
+- [x] GUI 화상회의/PC 출력 소리 동시 녹음(Windows WASAPI Loopback + 마이크 실시간 믹싱, 이어폰·헤드셋 호환) 추가
 - [x] 녹음 실시간 디스크 스트리밍(`.wav.part` 주기적 flush/fsync) + 백그라운드 청크 `.m4a` 인코딩(UI 멈춤 제거) + 비정상 종료 자동 복구 + 녹음·STT 중 Windows 자동 절전 방지
 - [x] 기본 엔진·모델을 Cohere Transcribe 2.0 (`crispasr` / `cohere-2`)으로 승격 (`crispasr.dll` 세션 기반 35초 무음 청킹 실시간 진행률·ETA, 실행 직전 RAM 체크로 `Q8_0`/`Q5_K` 자동 선택, `cohere-2-nano` 경량 옵션, `sorimd setup-crispasr`)
 - [x] 프로젝트/CLI 이름을 `sorimd`로 변경하기 (`local-stt` → `sorimd`)

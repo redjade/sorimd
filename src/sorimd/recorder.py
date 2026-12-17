@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -18,6 +19,11 @@ import numpy as np
 import sounddevice as sd
 
 from sorimd.audio import decode_to_float32_16k_mono
+
+try:
+    import pyaudiowpatch as _pyaudio  # type: ignore[import-not-found]
+except Exception:
+    _pyaudio = None
 
 CLIP_THRESHOLD = 0.95  # ~ -0.45 dBFS
 MIN_DB = -65.0
@@ -136,6 +142,164 @@ def list_input_devices(*, include_all_apis: bool = False) -> list[InputDeviceInf
             is_default=True,
         )
     return results
+
+
+@dataclass(frozen=True, slots=True)
+class LoopbackDeviceInfo:
+    """Windows WASAPI Loopback playback device metadata for video-meeting capture."""
+
+    index: int
+    name: str
+    default_samplerate: int
+    channels: int
+    is_default: bool = False
+
+    def display_label(self) -> str:
+        clean = self.name.removesuffix(" [Loopback]").strip()
+        prefix = "[기본] " if self.is_default else ""
+        return f"{prefix}{clean}"
+
+
+def is_loopback_supported() -> bool:
+    """Return True when Windows WASAPI Loopback capture (PyAudioWPatch) is available."""
+    return platform.system() == "Windows" and _pyaudio is not None
+
+
+def list_loopback_devices() -> list[LoopbackDeviceInfo]:
+    """Return Windows WASAPI Loopback output devices (default playback device first)."""
+    if not is_loopback_supported():
+        return []
+
+    pa = _pyaudio.PyAudio()
+    try:
+        wasapi = pa.get_host_api_info_by_type(_pyaudio.paWASAPI)
+        def_out_idx = int(wasapi.get("defaultOutputDevice", -1))
+        def_out_name = ""
+        if def_out_idx >= 0:
+            try:
+                def_out_name = str(pa.get_device_info_by_index(def_out_idx).get("name", "")).strip()
+            except Exception:
+                def_out_name = ""
+
+        results: list[LoopbackDeviceInfo] = []
+        seen: set[str] = set()
+        for dev in pa.get_loopback_device_info_generator():
+            raw_name = str(dev.get("name", "")).replace("\r", " ").replace("\n", " ").strip()
+            if not raw_name or raw_name in seen:
+                continue
+            seen.add(raw_name)
+            is_def = bool(def_out_name and def_out_name in raw_name)
+            sr = int(dev.get("defaultSampleRate", 48000) or 48000)
+            ch = max(1, int(dev.get("maxInputChannels", 2) or 2))
+            results.append(
+                LoopbackDeviceInfo(
+                    index=int(dev["index"]),
+                    name=raw_name,
+                    default_samplerate=sr,
+                    channels=ch,
+                    is_default=is_def,
+                )
+            )
+    finally:
+        pa.terminate()
+
+    results.sort(key=lambda d: (not d.is_default, d.index))
+    if results and not any(d.is_default for d in results):
+        first = results[0]
+        results[0] = LoopbackDeviceInfo(
+            index=first.index,
+            name=first.name,
+            default_samplerate=first.default_samplerate,
+            channels=first.channels,
+            is_default=True,
+        )
+    return results
+
+
+def resample_mono_linear(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Fast linear resampler for matching WASAPI loopback rate to the microphone rate."""
+    mono = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if mono.size == 0 or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return mono
+    dst_len = max(1, int(round(mono.size * (float(dst_rate) / float(src_rate)))))
+    if dst_len == mono.size:
+        return mono
+    x_old = np.linspace(0.0, 1.0, num=mono.size, endpoint=False, dtype=np.float64)
+    x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False, dtype=np.float64)
+    return np.interp(x_new, x_old, mono).astype(np.float32)
+
+
+def soft_mix_audio(mic: np.ndarray, loopback: np.ndarray) -> np.ndarray:
+    """Mix microphone + loopback at full unity gain with gentle soft-limiting above 0.90.
+
+    Keeps solo speech at full natural loudness (no -6dB attenuation) while preventing
+    harsh digital clipping if both local and remote speakers talk loudly simultaneously.
+    """
+    summed = np.asarray(mic, dtype=np.float32) + np.asarray(loopback, dtype=np.float32)
+    threshold = 0.90
+    headroom = 0.10
+    abs_val = np.abs(summed)
+    over = abs_val > threshold
+    if np.any(over):
+        limited = threshold + headroom * np.tanh((abs_val[over] - threshold) / headroom)
+        summed = summed.copy()
+        summed[over] = np.copysign(limited, summed[over])
+    return np.clip(summed, -1.0, 1.0).astype(np.float32)
+
+
+class _LoopbackRingBuffer:
+    """Thread-safe bounded FIFO buffer for non-blocking loopback-to-mic mixing."""
+
+    def __init__(self, max_samples: int) -> None:
+        self._max_samples = max(1024, int(max_samples))
+        self._lock = threading.Lock()
+        self._chunks: deque[np.ndarray] = deque()
+        self._total = 0
+
+    def push(self, samples: np.ndarray) -> None:
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return
+        with self._lock:
+            self._chunks.append(arr)
+            self._total += int(arr.size)
+            # Drop oldest backlog if loopback ever drifts ahead of mic master clock
+            while self._total > self._max_samples and self._chunks:
+                overflow = self._total - self._max_samples
+                head = self._chunks[0]
+                if head.size <= overflow:
+                    self._chunks.popleft()
+                    self._total -= int(head.size)
+                else:
+                    self._chunks[0] = head[overflow:]
+                    self._total -= overflow
+
+    def pop(self, n_samples: int) -> np.ndarray:
+        """Pop up to n_samples; zero-pads missing tail when PC speaker is silent."""
+        if n_samples <= 0:
+            return np.zeros(0, dtype=np.float32)
+        out = np.zeros(n_samples, dtype=np.float32)
+        filled = 0
+        with self._lock:
+            while filled < n_samples and self._chunks:
+                head = self._chunks[0]
+                need = n_samples - filled
+                if head.size <= need:
+                    out[filled : filled + head.size] = head
+                    filled += int(head.size)
+                    self._total -= int(head.size)
+                    self._chunks.popleft()
+                else:
+                    out[filled:] = head[:need]
+                    self._chunks[0] = head[need:]
+                    self._total -= need
+                    filled = n_samples
+        return out
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chunks.clear()
+            self._total = 0
 
 
 def _build_pcm16_wav_header(sample_rate: int, data_bytes: int, channels: int = 1) -> bytes:
@@ -528,9 +692,13 @@ class AudioRecorder:
         sample_rate: int | None = None,
         *,
         part_path: Path | None = None,
+        capture_loopback: bool = False,
+        loopback_device_index: int | None = None,
     ) -> None:
         self.device_index = device_index
         self.part_path: Path | None = part_path.expanduser().resolve() if part_path else None
+        self.capture_loopback = bool(capture_loopback)
+        self.loopback_device_index = loopback_device_index
         if sample_rate is None:
             resolved_sr = 44100
             try:
@@ -552,6 +720,16 @@ class AudioRecorder:
         self._writer_thread: threading.Thread | None = None
         self._writer_error: Exception | None = None
         self._written_samples = 0
+
+        # Optional Windows WASAPI Loopback state (video meeting system audio)
+        self._loopback_buf = _LoopbackRingBuffer(max_samples=int(self.sample_rate * 0.6))
+        self._loopback_pa: Any = None
+        self._loopback_stream: Any = None
+        self._loopback_sr: int = self.sample_rate
+        self._loopback_channels: int = 2
+        self._loopback_rms_db: float = MIN_DB
+        self._loopback_last_mono: float = 0.0
+        self.loopback_device_name: str = ""
 
         self._stream: sd.InputStream | None = None
         self._recording = False
@@ -589,6 +767,15 @@ class AudioRecorder:
     def level_rms(self) -> float:
         """Recent audio input RMS level normalized in [0.0, 1.0]."""
         return self._level_rms
+
+    @property
+    def loopback_rms_db(self) -> float:
+        """Recent PC system output (loopback) RMS level in dBFS (MIN_DB when silent/inactive)."""
+        if not self.capture_loopback or not self._recording or self._paused:
+            return MIN_DB
+        if time.monotonic() - self._loopback_last_mono > 0.35:
+            return MIN_DB
+        return round(self._loopback_rms_db, 1)
 
     def reset_clip_counter(self) -> None:
         self._clip_count = 0
@@ -671,6 +858,104 @@ class AudioRecorder:
         except Exception as exc:
             self._writer_error = exc
 
+    def _loopback_callback(
+        self,
+        in_data: bytes,
+        frame_count: int,
+        time_info: Any,
+        status: Any,
+    ) -> tuple[None, int]:
+        del frame_count, time_info, status
+        cont = int(_pyaudio.paContinue) if _pyaudio is not None else 0
+        if self._paused or not in_data:
+            return (None, cont)
+
+        arr = np.frombuffer(in_data, dtype=np.float32)
+        if arr.size == 0:
+            return (None, cont)
+
+        if self._loopback_channels > 1:
+            usable = (arr.size // self._loopback_channels) * self._loopback_channels
+            mono = arr[:usable].reshape(-1, self._loopback_channels).mean(axis=1).astype(np.float32)
+        else:
+            mono = arr.copy()
+
+        if mono.size:
+            rms = float(np.sqrt(np.mean(mono * mono)))
+            self._loopback_rms_db = linear_to_db(rms)
+            self._loopback_last_mono = time.monotonic()
+            if self._loopback_sr != self.sample_rate:
+                mono = resample_mono_linear(mono, self._loopback_sr, self.sample_rate)
+            self._loopback_buf.push(mono)
+
+        return (None, cont)
+
+    def _start_loopback_stream(self) -> None:
+        if not is_loopback_supported():
+            raise RuntimeError(
+                "화상회의(PC 출력) 동시 녹음은 Windows WASAPI Loopback(PyAudioWPatch) 환경에서만 지원됩니다."
+            )
+        devices = list_loopback_devices()
+        if not devices:
+            raise RuntimeError("캡처할 Windows 오디오 출력(스피커/헤드셋) 장치를 찾을 수 없습니다.")
+
+        chosen: LoopbackDeviceInfo | None = None
+        if self.loopback_device_index is not None:
+            for d in devices:
+                if d.index == self.loopback_device_index:
+                    chosen = d
+                    break
+        if chosen is None:
+            chosen = devices[0]
+
+        self._loopback_sr = chosen.default_samplerate
+        self._loopback_channels = chosen.channels
+        self.loopback_device_name = chosen.display_label()
+        self._loopback_buf.clear()
+        self._loopback_rms_db = MIN_DB
+        self._loopback_last_mono = 0.0
+
+        pa = _pyaudio.PyAudio()
+        try:
+            stream = pa.open(
+                format=_pyaudio.paFloat32,
+                channels=chosen.channels,
+                rate=chosen.default_samplerate,
+                input=True,
+                input_device_index=chosen.index,
+                frames_per_buffer=1024,
+                stream_callback=self._loopback_callback,
+            )
+            stream.start_stream()
+            self._loopback_pa = pa
+            self._loopback_stream = stream
+        except Exception:
+            pa.terminate()
+            raise
+
+    def _stop_loopback_stream(self) -> None:
+        stream = self._loopback_stream
+        pa = self._loopback_pa
+        self._loopback_stream = None
+        self._loopback_pa = None
+        if stream is not None:
+            try:
+                stream.stop_stream()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+        if pa is not None:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+        self._loopback_buf.clear()
+        self._loopback_rms_db = MIN_DB
+        self._loopback_last_mono = 0.0
+
     def _callback(
         self,
         indata: np.ndarray,
@@ -696,11 +981,17 @@ class AudioRecorder:
                 self._clip_count += 1
                 self._last_clip_mono = time.monotonic()
 
+        if self.capture_loopback and mono.size:
+            lb_chunk = self._loopback_buf.pop(int(mono.size))
+            out_chunk = soft_mix_audio(mono, lb_chunk)
+        else:
+            out_chunk = mono
+
         if self._write_queue is not None:
-            self._write_queue.put(mono)
+            self._write_queue.put(out_chunk)
         else:
             with self._lock:
-                self._chunks.append(mono)
+                self._chunks.append(out_chunk)
 
     def start(self) -> None:
         if self._recording:
@@ -732,6 +1023,8 @@ class AudioRecorder:
             self._writer_thread = None
 
         try:
+            if self.capture_loopback:
+                self._start_loopback_stream()
             self._stream = sd.InputStream(
                 device=self.device_index,
                 samplerate=self.sample_rate,
@@ -741,6 +1034,7 @@ class AudioRecorder:
             )
             self._stream.start()
         except Exception:
+            self._stop_loopback_stream()
             self._stop_writer_thread(remove_part=True)
             raise
 
@@ -769,6 +1063,7 @@ class AudioRecorder:
             self._accumulated_sec += max(0.0, time.monotonic() - self._segment_start_mono)
             self._segment_start_mono = None
         self._paused = True
+        self._loopback_buf.clear()
         self._level_rms = 0.0
         self._rms_db = MIN_DB
         self._peak_db = MIN_DB
@@ -776,6 +1071,7 @@ class AudioRecorder:
     def resume(self) -> None:
         if not self._recording or not self._paused:
             return
+        self._loopback_buf.clear()
         self._segment_start_mono = time.monotonic()
         self._paused = False
 
@@ -793,6 +1089,7 @@ class AudioRecorder:
             finally:
                 self._stream.close()
                 self._stream = None
+        self._stop_loopback_stream()
         self._recording = False
         self._paused = False
         self._level_rms = 0.0
@@ -818,6 +1115,7 @@ class AudioRecorder:
             finally:
                 self._stream.close()
                 self._stream = None
+        self._stop_loopback_stream()
         self._recording = False
         self._paused = False
         self._level_rms = 0.0
@@ -865,6 +1163,7 @@ class AudioRecorder:
             finally:
                 self._stream.close()
                 self._stream = None
+        self._stop_loopback_stream()
         self._recording = False
         self._paused = False
         self._level_rms = 0.0

@@ -43,11 +43,14 @@ from sorimd.recorder import (
     AudioPlayer,
     AudioRecorder,
     InputDeviceInfo,
+    LoopbackDeviceInfo,
     MicCheckResult,
     analyze_mic_samples,
     encode_wav_to_m4a,
     find_unfinished_recordings,
+    is_loopback_supported,
     list_input_devices,
+    list_loopback_devices,
     recover_unfinished_recording,
 )
 from sorimd.telemetry import (
@@ -690,6 +693,8 @@ class SorimdApp:
         self._recorder: AudioRecorder | None = None
         self._sleep_guard = ThreadSleepGuard()
         self._devices: list[InputDeviceInfo] = []
+        self._loopback_devices: list[LoopbackDeviceInfo] = []
+        self._loopback_supported = is_loopback_supported()
         self._recordings: list[dict[str, Any]] = []
         self._queued_files: list[Path] = []
         self._last_md_path: Path | None = None
@@ -700,6 +705,7 @@ class SorimdApp:
         vk_devs = detect_vulkan_devices()
         self._vulkan_gpu_name = vk_devs[0].name if vk_devs else None
         self._saved_device_name = prefs.device_name
+        self._saved_loopback_name = prefs.loopback_device_name
 
         # Settings variables (persisted via gui-prefs.json)
         self.engine_var = tk.StringVar(value=resolved_engine)
@@ -711,6 +717,10 @@ class SorimdApp:
         self.prompt_var = tk.StringVar(value=prefs.prompt)
         self.glossary_var = tk.StringVar(value=prefs.glossary_file)
         self.device_var = tk.StringVar(value="")
+        self.capture_loopback_var = tk.BooleanVar(
+            value=bool(prefs.capture_loopback and self._loopback_supported)
+        )
+        self.loopback_device_var = tk.StringVar(value="")
 
         # Live UI state variables
         self.runtime_banner_var = tk.StringVar(value="")
@@ -735,6 +745,9 @@ class SorimdApp:
 
         self.device_var.trace_add("write", lambda *_: self._persist_prefs())
         self.auto_stt_var.trace_add("write", lambda *_: self._persist_prefs())
+        self.capture_loopback_var.trace_add("write", lambda *_: self._on_loopback_toggle())
+        self.loopback_device_var.trace_add("write", lambda *_: self._persist_prefs())
+        self._sync_loopback_combo_state()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(150, self._poll_events)
@@ -797,12 +810,34 @@ class SorimdApp:
         rec_card.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
 
         mic_row = ttk.Frame(rec_card)
-        mic_row.pack(fill=tk.X, pady=(0, 6))
+        mic_row.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(mic_row, text="마이크:").pack(side=tk.LEFT)
         self.device_combo = ttk.Combobox(
             mic_row, textvariable=self.device_var, state="readonly"
         )
         self.device_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+
+        lb_check_row = ttk.Frame(rec_card)
+        lb_check_row.pack(fill=tk.X, pady=(0, 2))
+        self.loopback_check = ttk.Checkbutton(
+            lb_check_row,
+            text=(
+                "화상회의 소리(PC 출력) 함께 녹음 (이어폰·헤드셋 호환)"
+                if self._loopback_supported
+                else "화상회의 소리(PC 출력) 함께 녹음 (Windows 전용)"
+            ),
+            variable=self.capture_loopback_var,
+            state=tk.NORMAL if self._loopback_supported else tk.DISABLED,
+        )
+        self.loopback_check.pack(side=tk.LEFT)
+
+        lb_row = ttk.Frame(rec_card)
+        lb_row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(lb_row, text="PC 출력:").pack(side=tk.LEFT)
+        self.loopback_combo = ttk.Combobox(
+            lb_row, textvariable=self.loopback_device_var, state="readonly"
+        )
+        self.loopback_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
         timer_row = ttk.Frame(rec_card)
         timer_row.pack(fill=tk.X, pady=(0, 4))
@@ -1051,6 +1086,8 @@ class SorimdApp:
             glossary_file=self.glossary_var.get(),
             prompt=self.prompt_var.get(),
             device_name=self.device_var.get(),
+            capture_loopback=self.capture_loopback_var.get(),
+            loopback_device_name=self.loopback_device_var.get(),
         )
         try:
             save_gui_prefs(prefs)
@@ -1087,13 +1124,28 @@ class SorimdApp:
         self.log_text.see(tk.END)
         self.log_text.configure(state=tk.DISABLED)
 
+    def _on_loopback_toggle(self) -> None:
+        self._sync_loopback_combo_state()
+        self._persist_prefs()
+
+    def _sync_loopback_combo_state(self) -> None:
+        recording = self._recorder is not None and self._recorder.is_recording
+        if not self._loopback_supported:
+            self.loopback_check.configure(state=tk.DISABLED)
+            self.loopback_combo.configure(state=tk.DISABLED)
+            return
+        self.loopback_check.configure(state=tk.DISABLED if recording else tk.NORMAL)
+        if recording or not self.capture_loopback_var.get() or not self._loopback_devices:
+            self.loopback_combo.configure(state=tk.DISABLED)
+        else:
+            self.loopback_combo.configure(state="readonly")
+
     def _refresh_devices(self) -> None:
         try:
             self._devices = list_input_devices()
         except Exception as exc:
             self._devices = []
             self._append_log(f"마이크 목록 조회 실패: {exc}")
-            return
         labels = [d.display_label() for d in self._devices]
         self.device_combo["values"] = labels
         if self._saved_device_name and self._saved_device_name in labels:
@@ -1101,9 +1153,30 @@ class SorimdApp:
         elif labels:
             self.device_var.set(labels[0])
 
+        if self._loopback_supported:
+            try:
+                self._loopback_devices = list_loopback_devices()
+            except Exception as exc:
+                self._loopback_devices = []
+                self._append_log(f"PC 출력 장치 목록 조회 실패: {exc}")
+            lb_labels = [d.display_label() for d in self._loopback_devices]
+            self.loopback_combo["values"] = lb_labels
+            if self._saved_loopback_name and self._saved_loopback_name in lb_labels:
+                self.loopback_device_var.set(self._saved_loopback_name)
+            elif lb_labels:
+                self.loopback_device_var.set(lb_labels[0])
+        self._sync_loopback_combo_state()
+
     def _selected_device_index(self) -> int | None:
         label = self.device_var.get()
         for dev in self._devices:
+            if dev.display_label() == label:
+                return dev.index
+        return None
+
+    def _selected_loopback_index(self) -> int | None:
+        label = self.loopback_device_var.get()
+        for dev in self._loopback_devices:
             if dev.display_label() == label:
                 return dev.index
         return None
@@ -1328,10 +1401,13 @@ class SorimdApp:
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
         part_path = out_dir / f"{stamp}_recording{WAV_PART_SUFFIX}"
+        use_loopback = bool(self.capture_loopback_var.get() and self._loopback_supported)
         try:
             self._recorder = AudioRecorder(
                 device_index=self._selected_device_index(),
                 part_path=part_path,
+                capture_loopback=use_loopback,
+                loopback_device_index=self._selected_loopback_index() if use_loopback else None,
             )
             self._recorder.start()
         except Exception as exc:
@@ -1344,14 +1420,23 @@ class SorimdApp:
         self.rec_pause_btn.configure(state=tk.NORMAL, text="⏸ 일시정지")
         self.rec_stop_btn.configure(state=tk.NORMAL)
         self.device_combo.configure(state=tk.DISABLED)
+        self._sync_loopback_combo_state()
         self.rec_state_var.set("● 녹음 중")
         self.rec_state_lbl.configure(foreground="#dc2626")
         self.clip_warn_var.set("")
-        self.status_var.set("회의 녹음 중... (실시간 디스크 저장 · 절전 방지 ON)")
-        self._append_log(
-            f"녹음 시작 (마이크={self.device_var.get()}, {self._recorder.sample_rate}Hz, "
-            f"실시간 저장={part_path.name}, 절전 방지 ON)"
-        )
+        if use_loopback:
+            self.status_var.set("회의 녹음 중... (마이크 + PC 출력 · 실시간 저장 · 절전 방지 ON)")
+            self._append_log(
+                f"녹음 시작 (마이크={self.device_var.get()}, "
+                f"PC 출력={self._recorder.loopback_device_name or self.loopback_device_var.get()}, "
+                f"{self._recorder.sample_rate}Hz, 실시간 저장={part_path.name}, 절전 방지 ON)"
+            )
+        else:
+            self.status_var.set("회의 녹음 중... (실시간 디스크 저장 · 절전 방지 ON)")
+            self._append_log(
+                f"녹음 시작 (마이크={self.device_var.get()}, {self._recorder.sample_rate}Hz, "
+                f"실시간 저장={part_path.name}, 절전 방지 ON)"
+            )
 
     def _toggle_pause(self) -> None:
         if self._recorder is None or not self._recorder.is_recording:
@@ -1398,6 +1483,7 @@ class SorimdApp:
             self.rec_pause_btn.configure(state=tk.DISABLED, text="⏸ 일시정지")
             self.rec_stop_btn.configure(state=tk.DISABLED)
             self.device_combo.configure(state="readonly")
+            self._sync_loopback_combo_state()
             self.rec_state_var.set("대기 중")
             self.rec_state_lbl.configure(foreground="#475569")
             self.rec_timer_var.set("00:00:00")
@@ -1685,9 +1771,16 @@ class SorimdApp:
             self.rec_timer_var.set(format_hms(self._recorder.elapsed_seconds))
             snap = self._recorder.meter_snapshot()
             self.vu_meter.update_meter(snap)
-            self.db_readout_var.set(
-                f"현재 {snap.rms_db:5.1f} dB (피크 {snap.peak_db:5.1f} dB) | {snap.status_label()}"
-            )
+            if self._recorder.capture_loopback:
+                lb_db = self._recorder.loopback_rms_db
+                lb_txt = "무음" if lb_db <= MIN_DB + 0.5 else f"{lb_db:5.1f} dB"
+                self.db_readout_var.set(
+                    f"마이크 {snap.rms_db:5.1f} dB | PC 출력 {lb_txt} | {snap.status_label()}"
+                )
+            else:
+                self.db_readout_var.set(
+                    f"현재 {snap.rms_db:5.1f} dB (피크 {snap.peak_db:5.1f} dB) | {snap.status_label()}"
+                )
             if snap.clip_count > 0:
                 self.clip_warn_var.set(f"⚠ 찢어짐(클리핑) {snap.clip_count}회")
             else:
