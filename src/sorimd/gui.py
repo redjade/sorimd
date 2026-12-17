@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import platform
 import queue
+import re
+import shutil
 import subprocess
 import threading
 import time
@@ -18,7 +20,11 @@ import numpy as np
 
 from sorimd import __version__
 from sorimd.audio import probe_audio
-from sorimd.crispasr_runtime import find_crispasr_library, is_crispasr_vulkan
+from sorimd.crispasr_runtime import (
+    find_crispasr_library,
+    install_crispasr_runtime,
+    is_crispasr_vulkan,
+)
 from sorimd.doctor import default_cpu_threads
 from sorimd.engines import TranscribeConfig, create_engine, resolve_engine_name
 from sorimd.formatter import (
@@ -34,7 +40,15 @@ from sorimd.gui_prefs import (
     rename_recording_and_transcripts,
     save_gui_prefs,
 )
-from sorimd.models import DEFAULT_MODEL, format_hms
+from sorimd.models import (
+    COHERE_HIGH_QUALITY_ALIAS,
+    COHERE_LOW_MEM_ALIAS,
+    COHERE_NANO_ALIAS,
+    DEFAULT_MODEL,
+    SUPPORTED_AUDIO_EXTENSIONS,
+    format_hms,
+    pull_crispasr_model,
+)
 from sorimd.power import ThreadSleepGuard, prevent_system_sleep
 from sorimd.recorder import (
     MIN_DB,
@@ -58,6 +72,11 @@ from sorimd.telemetry import (
     ResourceMonitor,
     format_clock,
     format_duration_short,
+)
+from sorimd.updater import (
+    apply_update,
+    check_for_updates,
+    collect_gui_status_snapshot,
 )
 from sorimd.vulkan import detect_vulkan_devices
 
@@ -92,20 +111,100 @@ def _strip_frontmatter(markdown_text: str) -> str:
     return markdown_text
 
 
-class TranscriptViewerDialog(tk.Toplevel):
-    """Lightweight built-in transcript viewer with one-click copy and Notepad/default-app open."""
+_TS_HMS_RE = re.compile(r"\[(\d{2}:\d{2}:\d{2})(?:\s*-\s*\d{2}:\d{2}:\d{2})?\]")
+_LOW_DISK_WARNING_BYTES = 1024 * 1024 * 1024  # 1 GB
 
-    def __init__(self, master: tk.Misc, md_path: Path) -> None:
+
+def _parse_hms_to_seconds(hms: str) -> float:
+    parts = hms.strip().split(":")
+    if len(parts) != 3:
+        return 0.0
+    hh, mm, ss = (int(p) for p in parts)
+    return float(hh * 3600 + mm * 60 + ss)
+
+
+def _find_paired_audio_for_transcript(md_path: Path) -> Path | None:
+    """Locate the sibling audio recording file for `<stem>.transcript.md`."""
+    resolved = md_path.expanduser().resolve()
+    name = resolved.name
+    if name.lower().endswith(".transcript.md"):
+        stem = name[: -len(".transcript.md")]
+    else:
+        stem = resolved.stem
+    for ext in SUPPORTED_AUDIO_EXTENSIONS:
+        cand = resolved.with_name(f"{stem}{ext}")
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _build_llm_meeting_prompt(
+    markdown_text: str,
+    *,
+    context_path: Path | None = None,
+) -> str:
+    """Combine a structured meeting-notes prompt + optional correction context + transcript body."""
+    body = _strip_frontmatter(markdown_text)
+    sections: list[str] = [
+        "아래 음성 전사 원문을 바탕으로 구조화된 한국어 회의록을 작성해 주세요.",
+        "",
+        "## 정리 지침",
+        "1. 원문의 시간대(`[HH:MM:SS]`) 근거를 유지하며 안건별로 요약해 주세요.",
+        "2. 결정 사항 / 보류·확인 필요 사항 / 액션 아이템(담당·기한)을 구분해 정리해 주세요.",
+        "3. 발음 오인식이 의심되는 고유명사는 아래 컨텍스트/교정표를 우선 적용하고, 불확실한 숫자·명칭은 `*(STT 확인 필요)*`로 표시해 주세요.",
+    ]
+    if context_path is not None and context_path.is_file():
+        ctx_text = context_path.read_text(encoding="utf-8", errors="replace").strip()
+        if ctx_text:
+            sections.extend(
+                [
+                    "",
+                    f"## 참고 컨텍스트 / 오인식 교정표 ({context_path.name})",
+                    ctx_text,
+                ]
+            )
+    sections.extend(["", "## 전사 원문", body])
+    return "\n".join(sections).strip() + "\n"
+
+
+class TranscriptViewerDialog(tk.Toplevel):
+    """Built-in transcript viewer with clickable timestamp audio seek and one-click LLM copy."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        md_path: Path,
+        *,
+        audio_path: Path | None = None,
+        player: AudioPlayer | None = None,
+        context_file: str = "",
+    ) -> None:
         super().__init__(master)
         self._md_path = md_path
         self._content = md_path.read_text(encoding="utf-8")
+        self._audio_path = audio_path or _find_paired_audio_for_transcript(md_path)
+        self._owns_player = player is None
+        self._player = player or AudioPlayer()
+        self._context_path = (
+            Path(context_file).expanduser().resolve()
+            if context_file and context_file.strip()
+            else None
+        )
 
         self.title(f"전사 결과 - {md_path.name}")
-        self.geometry("820x660")
-        self.minsize(640, 480)
+        self.geometry("880x680")
+        self.minsize(680, 500)
         self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._copy_feedback_var = tk.StringVar(value="")
+        self._play_status_var = tk.StringVar(
+            value=(
+                "💡 [HH:MM:SS] 타임스탬프를 클릭하면 해당 시점의 녹음을 바로 재생합니다."
+                if self._audio_path is not None
+                else ""
+            )
+        )
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -114,7 +213,7 @@ class TranscriptViewerDialog(tk.Toplevel):
 
         # Top file info
         info_row = ttk.Frame(outer)
-        info_row.pack(fill=tk.X, pady=(0, 8))
+        info_row.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(
             info_row,
             text=f"{self._md_path.name}  ({len(self._content):,}자)",
@@ -129,15 +228,18 @@ class TranscriptViewerDialog(tk.Toplevel):
 
         # Action toolbar
         bar = ttk.Frame(outer)
-        bar.pack(fill=tk.X, pady=(0, 8))
+        bar.pack(fill=tk.X, pady=(0, 6))
         ttk.Button(
-            bar, text="📋 전체 복사", style="Action.TButton", command=self._copy_all
+            bar, text="🤖 LLM 회의록용 복사", style="Primary.TButton", command=self._copy_for_llm
         ).pack(side=tk.LEFT)
         ttk.Button(
             bar, text="📋 본문만 복사", style="Action.TButton", command=self._copy_body
         ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(
+            bar, text="📋 전체 복사", style="Action.TButton", command=self._copy_all
+        ).pack(side=tk.LEFT, padx=(6, 0))
         editor_label = (
-            "📝 메모장으로 열기" if platform.system() == "Windows" else "📝 텍스트 편집기로 열기"
+            "📝 메모장" if platform.system() == "Windows" else "📝 편집기"
         )
         ttk.Button(
             bar,
@@ -147,7 +249,7 @@ class TranscriptViewerDialog(tk.Toplevel):
         ).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(
             bar,
-            text="🔗 기본 앱으로 열기",
+            text="🔗 기본 앱",
             style="Action.TButton",
             command=lambda: _open_path_in_os(self._md_path),
         ).pack(side=tk.LEFT, padx=(6, 0))
@@ -158,7 +260,28 @@ class TranscriptViewerDialog(tk.Toplevel):
             command=lambda: _open_path_in_os(self._md_path.parent),
         ).pack(side=tk.RIGHT)
 
-        # Readable text view (Ctrl+C copy works, editing blocked)
+        # Audio jump playback bar (shown when paired audio recording exists)
+        if self._audio_path is not None:
+            play_bar = ttk.Frame(outer)
+            play_bar.pack(fill=tk.X, pady=(0, 6))
+            ttk.Label(
+                play_bar,
+                textvariable=self._play_status_var,
+                foreground="#2563eb",
+                font=("Segoe UI", 9),
+            ).pack(side=tk.LEFT)
+            self._stop_play_btn = ttk.Button(
+                play_bar,
+                text="■ 재생 정지",
+                style="Action.TButton",
+                command=self._stop_audio,
+                state=tk.DISABLED,
+            )
+            self._stop_play_btn.pack(side=tk.RIGHT)
+        else:
+            self._stop_play_btn = None
+
+        # Readable text view with clickable [HH:MM:SS] timestamp tags
         viewer = scrolledtext.ScrolledText(
             outer,
             wrap=tk.WORD,
@@ -170,7 +293,76 @@ class TranscriptViewerDialog(tk.Toplevel):
         )
         viewer.pack(fill=tk.BOTH, expand=True)
         viewer.insert("1.0", self._content)
+
+        if self._audio_path is not None:
+            self._bind_timestamp_links(viewer)
+
         viewer.configure(state=tk.DISABLED)
+
+    def _bind_timestamp_links(self, viewer: scrolledtext.ScrolledText) -> None:
+        lines = self._content.splitlines()
+        for line_no, line in enumerate(lines, start=1):
+            for match in _TS_HMS_RE.finditer(line):
+                hms = match.group(1)
+                sec = _parse_hms_to_seconds(hms)
+                tag_name = f"ts_{line_no}_{match.start()}"
+                start_idx = f"{line_no}.{match.start()}"
+                end_idx = f"{line_no}.{match.end()}"
+                viewer.tag_add(tag_name, start_idx, end_idx)
+                viewer.tag_config(
+                    tag_name,
+                    foreground="#2563eb",
+                    underline=True,
+                )
+                viewer.tag_bind(
+                    tag_name,
+                    "<Button-1>",
+                    lambda _e, s=sec, label=hms: self._play_from(s, label),
+                )
+                viewer.tag_bind(
+                    tag_name, "<Enter>", lambda _e: viewer.configure(cursor="hand2")
+                )
+                viewer.tag_bind(
+                    tag_name, "<Leave>", lambda _e: viewer.configure(cursor="")
+                )
+
+    def _play_from(self, start_seconds: float, label: str) -> None:
+        if self._audio_path is None or not self._audio_path.is_file():
+            return
+        self._play_status_var.set(f"▶ {label} 부터 재생 중... ({self._audio_path.name})")
+        if self._stop_play_btn is not None:
+            self._stop_play_btn.configure(state=tk.NORMAL)
+
+        def _done() -> None:
+            try:
+                self.after(0, self._on_audio_stopped)
+            except tk.TclError:
+                pass
+
+        def _err(msg: str) -> None:
+            try:
+                self.after(0, lambda: self._play_status_var.set(f"재생 오류: {msg}"))
+            except tk.TclError:
+                pass
+
+        self._player.play_file_from(
+            self._audio_path,
+            start_seconds,
+            on_finished=_done,
+            on_error=_err,
+        )
+
+    def _stop_audio(self) -> None:
+        self._player.stop()
+        self._on_audio_stopped()
+
+    def _on_audio_stopped(self) -> None:
+        if self._audio_path is not None:
+            self._play_status_var.set(
+                "💡 [HH:MM:SS] 타임스탬프를 클릭하면 해당 시점의 녹음을 바로 재생합니다."
+            )
+        if self._stop_play_btn is not None:
+            self._stop_play_btn.configure(state=tk.DISABLED)
 
     def _copy_text(self, text: str, label: str) -> None:
         self.clipboard_clear()
@@ -184,6 +376,20 @@ class TranscriptViewerDialog(tk.Toplevel):
 
     def _copy_body(self) -> None:
         self._copy_text(_strip_frontmatter(self._content), "본문 복사 완료")
+
+    def _copy_for_llm(self) -> None:
+        ctx_valid = self._context_path if (self._context_path and self._context_path.is_file()) else None
+        payload = _build_llm_meeting_prompt(self._content, context_path=ctx_valid)
+        tag = (
+            f"LLM 회의록용 복사 완료 (교정표 {ctx_valid.name} 포함)"
+            if ctx_valid is not None
+            else "LLM 회의록용 복사 완료"
+        )
+        self._copy_text(payload, tag)
+
+    def _on_close(self) -> None:
+        self._player.stop()
+        self.destroy()
 
 
 def _open_os_sound_settings() -> None:
@@ -524,17 +730,20 @@ class MicCheckDialog(tk.Toplevel):
 
 
 class SettingsDialog(tk.Toplevel):
-    """Power-user settings modal (kept out of the simple main window)."""
+    """Settings modal with General options and one-click Status / Up-to-date / Runtime & Model setup."""
 
     def __init__(self, master: tk.Misc, app: "SorimdApp") -> None:
         super().__init__(master)
-        self.title("sorimd 설정")
-        self.geometry("540x360")
+        self.title("sorimd 설정 & 상태")
+        self.geometry("620x480")
         self.resizable(False, False)
         self.transient(master)
         self.grab_set()
 
         self._app = app
+        self._busy = False
+        self._can_update = False
+
         self.engine_var = tk.StringVar(value=app.engine_var.get())
         self.model_var = tk.StringVar(value=app.model_var.get())
         self.lang_var = tk.StringVar(value=app.lang_var.get())
@@ -542,14 +751,38 @@ class SettingsDialog(tk.Toplevel):
         self.out_dir_var = tk.StringVar(value=app.out_dir_var.get())
         self.prompt_var = tk.StringVar(value=app.prompt_var.get())
         self.glossary_var = tk.StringVar(value=app.glossary_var.get())
+        self.context_var = tk.StringVar(value=app.context_var.get())
+
+        # Status / Up-to-date / Model management vars
+        self._app_ver_var = tk.StringVar(value="")
+        self._update_status_var = tk.StringVar(
+            value="오프라인 기본 (아래 버튼으로 최신 여부를 확인할 수 있습니다)"
+        )
+        self._runtime_status_var = tk.StringVar(value="")
+        self._ram_pref_var = tk.StringVar(value="")
+        self._op_status_var = tk.StringVar(value="")
+        self._model_status_vars: dict[str, tk.StringVar] = {
+            COHERE_HIGH_QUALITY_ALIAS: tk.StringVar(value=""),
+            COHERE_LOW_MEM_ALIAS: tk.StringVar(value=""),
+            COHERE_NANO_ALIAS: tk.StringVar(value=""),
+        }
+        self._model_dl_btns: dict[str, ttk.Button] = {}
 
         self._build_ui()
+        self._refresh_status_tab()
 
     def _build_ui(self) -> None:
-        frm = ttk.Frame(self, padding=14)
-        frm.pack(fill=tk.BOTH, expand=True)
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill=tk.BOTH, expand=True)
 
-        grid = ttk.Frame(frm)
+        notebook = ttk.Notebook(outer)
+        notebook.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+
+        # --- Tab 1: General Settings ---
+        tab_general = ttk.Frame(notebook, padding=12)
+        notebook.add(tab_general, text="⚙ 기본 설정")
+
+        grid = ttk.Frame(tab_general)
         grid.pack(fill=tk.X)
 
         ttk.Label(grid, text="엔진:").grid(row=0, column=0, sticky=tk.W, pady=5)
@@ -595,14 +828,14 @@ class SettingsDialog(tk.Toplevel):
         ).grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=(6, 10))
 
         # Paths
-        ttk.Label(frm, text="녹음 & 결과 저장 폴더:").pack(anchor=tk.W)
-        r_out = ttk.Frame(frm)
+        ttk.Label(tab_general, text="녹음 & 결과 저장 폴더:").pack(anchor=tk.W)
+        r_out = ttk.Frame(tab_general)
         r_out.pack(fill=tk.X, pady=(2, 8))
         ttk.Entry(r_out, textvariable=self.out_dir_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
         ttk.Button(r_out, text="찾아보기", command=self._pick_out_dir).pack(side=tk.LEFT, padx=(6, 0))
 
-        ttk.Label(frm, text="용어집 파일 (.txt, 선택):").pack(anchor=tk.W)
-        r_gl = ttk.Frame(frm)
+        ttk.Label(tab_general, text="STT 용어집 파일 (.txt, 선택):").pack(anchor=tk.W)
+        r_gl = ttk.Frame(tab_general)
         r_gl.pack(fill=tk.X, pady=(2, 8))
         ttk.Entry(r_gl, textvariable=self.glossary_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
         ttk.Button(r_gl, text="선택", command=self._pick_glossary).pack(side=tk.LEFT, padx=(6, 0))
@@ -610,13 +843,254 @@ class SettingsDialog(tk.Toplevel):
             side=tk.LEFT, padx=(4, 0)
         )
 
-        ttk.Label(frm, text="주제 힌트 (선택, 예: 주간 제품 기획 회의):").pack(anchor=tk.W)
-        ttk.Entry(frm, textvariable=self.prompt_var).pack(fill=tk.X, pady=(2, 12))
+        ttk.Label(
+            tab_general, text="LLM 오인식 교정표 / 컨텍스트 파일 (.md, 뷰어 원클릭 복사에 자동 포함):"
+        ).pack(anchor=tk.W)
+        r_ctx = ttk.Frame(tab_general)
+        r_ctx.pack(fill=tk.X, pady=(2, 8))
+        ttk.Entry(r_ctx, textvariable=self.context_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(r_ctx, text="선택", command=self._pick_context).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(r_ctx, text="지우기", command=lambda: self.context_var.set("")).pack(
+            side=tk.LEFT, padx=(4, 0)
+        )
 
-        btns = ttk.Frame(frm)
+        ttk.Label(tab_general, text="주제 힌트 (Whisper 엔진 전용, 선택):").pack(anchor=tk.W)
+        ttk.Entry(tab_general, textvariable=self.prompt_var).pack(fill=tk.X, pady=(2, 4))
+
+        # --- Tab 2: Status, Up-to-date, One-Click Setup ---
+        tab_status = ttk.Frame(notebook, padding=12)
+        notebook.add(tab_status, text="🔄 상태 · 업데이트 · 모델")
+
+        # App version & up-to-date check
+        ver_box = ttk.LabelFrame(tab_status, text="앱 버전 & 최신 여부 (Up-to-date)", padding=8)
+        ver_box.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(ver_box, textvariable=self._app_ver_var, font=("Segoe UI", 9, "bold")).pack(
+            anchor=tk.W
+        )
+        ttk.Label(
+            ver_box,
+            textvariable=self._update_status_var,
+            foreground="#334155",
+            wraplength=540,
+        ).pack(anchor=tk.W, pady=(2, 6))
+        ver_btns = ttk.Frame(ver_box)
+        ver_btns.pack(fill=tk.X)
+        self._check_upd_btn = ttk.Button(
+            ver_btns, text="🔄 최신 여부 확인", command=self._check_updates
+        )
+        self._check_upd_btn.pack(side=tk.LEFT)
+        self._apply_upd_btn = ttk.Button(
+            ver_btns,
+            text="⬇ 업데이트 적용",
+            command=self._apply_updates,
+            state=tk.DISABLED,
+        )
+        self._apply_upd_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        # Runtime status & one-click install
+        rt_box = ttk.LabelFrame(tab_status, text="Cohere Transcribe 2.0 런타임 (CrispASR)", padding=8)
+        rt_box.pack(fill=tk.X, pady=(0, 8))
+        rt_row = ttk.Frame(rt_box)
+        rt_row.pack(fill=tk.X)
+        ttk.Label(rt_row, textvariable=self._runtime_status_var, wraplength=410).pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+        self._install_rt_btn = ttk.Button(
+            rt_row, text="⬇ 런타임 설치", command=self._install_runtime
+        )
+        self._install_rt_btn.pack(side=tk.RIGHT)
+
+        # Model cache status & one-click pull
+        mod_box = ttk.LabelFrame(tab_status, text="로컬 모델 캐시 (완전 오프라인용)", padding=8)
+        mod_box.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(
+            mod_box, textvariable=self._ram_pref_var, foreground="#0369a1", font=("Segoe UI", 8)
+        ).pack(anchor=tk.W, pady=(0, 4))
+
+        model_rows = (
+            (COHERE_HIGH_QUALITY_ALIAS, "cohere-2-q8_0  (2.3GB · 고품질 기본)"),
+            (COHERE_LOW_MEM_ALIAS, "cohere-2-q5_k  (1.5GB · 16GB 저메모리)"),
+            (COHERE_NANO_ALIAS, "cohere-2-nano  (504MB · 초고속 35×)"),
+        )
+        for alias, title in model_rows:
+            r = ttk.Frame(mod_box)
+            r.pack(fill=tk.X, pady=2)
+            ttk.Label(r, text=title, width=34).pack(side=tk.LEFT)
+            ttk.Label(r, textvariable=self._model_status_vars[alias], width=12).pack(side=tk.LEFT)
+            btn = ttk.Button(
+                r,
+                text="⬇ 다운로드",
+                width=11,
+                command=lambda a=alias: self._pull_model(a),
+            )
+            btn.pack(side=tk.RIGHT)
+            self._model_dl_btns[alias] = btn
+
+        ttk.Label(
+            tab_status,
+            textvariable=self._op_status_var,
+            foreground="#0f766e",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor=tk.W, pady=(4, 0))
+
+        # Dialog footer buttons
+        btns = ttk.Frame(outer)
         btns.pack(fill=tk.X, side=tk.BOTTOM)
-        ttk.Button(btns, text="취소", command=self.destroy).pack(side=tk.RIGHT)
-        ttk.Button(btns, text="저장", command=self._save).pack(side=tk.RIGHT, padx=(0, 8))
+        ttk.Button(btns, text="닫기 / 취소", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="설정 저장", command=self._save).pack(side=tk.RIGHT, padx=(0, 8))
+
+    def _set_status_busy(self, busy: bool, msg: str = "") -> None:
+        self._busy = busy
+        self._op_status_var.set(msg)
+        state = tk.DISABLED if busy else tk.NORMAL
+        self._check_upd_btn.configure(state=state)
+        self._apply_upd_btn.configure(
+            state=(tk.NORMAL if (not busy and self._can_update) else tk.DISABLED)
+        )
+        self._install_rt_btn.configure(state=state)
+        for btn in self._model_dl_btns.values():
+            btn.configure(state=state)
+
+    def _refresh_status_tab(self) -> None:
+        snap = collect_gui_status_snapshot()
+        inst = snap["install"]
+        if inst.mode == "git-repo":
+            dirty_tag = " · 수정 중" if inst.dirty else ""
+            self._app_ver_var.set(
+                f"sorimd v{inst.version}  [로컬 Git 저장소 · {inst.branch or '?'} @ {inst.commit_short or '?'}{dirty_tag}]"
+            )
+        else:
+            self._app_ver_var.set(f"sorimd v{inst.version}  [설치형 패키지 · Python {snap['python']}]")
+
+        if snap["crispasr_ready"]:
+            gpu_tag = "Vulkan GPU" if snap["crispasr_vulkan"] else "CPU"
+            self._runtime_status_var.set(
+                f"✓ 준비됨 [{gpu_tag}] ({snap['crispasr_release']})"
+            )
+            self._install_rt_btn.configure(text="🔄 재설치")
+        else:
+            vk_note = (
+                f"Vulkan 감지: {snap['vulkan_devices'][0]}"
+                if snap["vulkan_devices"]
+                else "CPU 빌드 자동 선택"
+            )
+            self._runtime_status_var.set(f"✗ 미설치 ({vk_note})")
+            self._install_rt_btn.configure(text="⬇ 런타임 설치")
+
+        self._ram_pref_var.set(
+            f"현재 RAM: 가용 {snap['available_ram_gb']:.1f}GB / 전체 {snap['total_ram_gb']:.1f}GB "
+            f"→ 'cohere-2' 기본 실행 시 {snap['preferred_model']} 자동 선택"
+        )
+        for alias, var in self._model_status_vars.items():
+            cached = snap["models_cached"].get(alias, False)
+            var.set("✓ 캐시됨" if cached else "미설치")
+            if alias in self._model_dl_btns:
+                self._model_dl_btns[alias].configure(text="✓ 완료" if cached else "⬇ 다운로드")
+
+        self._app._update_runtime_banner()
+
+    def _check_updates(self) -> None:
+        if self._busy:
+            return
+        self._set_status_busy(True, "GitHub 최신 버전 확인 중...")
+
+        def _worker() -> None:
+            res = check_for_updates()
+
+            def _done() -> None:
+                if not self.winfo_exists():
+                    return
+                self._can_update = bool(res.can_auto_update)
+                self._update_status_var.set(res.summary)
+                self._set_status_busy(False, "")
+
+            try:
+                self.after(0, _done)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_updates(self) -> None:
+        if self._busy or not self._can_update:
+            return
+        self._set_status_busy(True, "업데이트 진행 중 (git pull / uv sync 또는 재설치)...")
+
+        def _worker() -> None:
+            ok, msg = apply_update()
+
+            def _done() -> None:
+                if not self.winfo_exists():
+                    return
+                self._can_update = False
+                self._update_status_var.set(msg)
+                self._set_status_busy(False, "✓ 업데이트 완료" if ok else "")
+                self._refresh_status_tab()
+                if ok:
+                    messagebox.showinfo("업데이트 완료", msg, parent=self)
+                else:
+                    messagebox.showerror("업데이트 오류", msg, parent=self)
+
+            try:
+                self.after(0, _done)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _install_runtime(self) -> None:
+        if self._busy:
+            return
+        self._set_status_busy(True, "CrispASR 런타임 다운로드 및 SHA-256 검증 중...")
+
+        def _worker() -> None:
+            try:
+                lib_path, variant = install_crispasr_runtime()
+                ok, msg = True, f"CrispASR ({variant}) 설치 완료: {lib_path.name}"
+            except Exception as exc:
+                ok, msg = False, f"런타임 설치 실패: {exc}"
+
+            def _done() -> None:
+                if not self.winfo_exists():
+                    return
+                self._set_status_busy(False, f"✓ {msg}" if ok else "")
+                self._refresh_status_tab()
+                if not ok:
+                    messagebox.showerror("설치 오류", msg, parent=self)
+
+            try:
+                self.after(0, _done)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _pull_model(self, alias: str) -> None:
+        if self._busy:
+            return
+        self._set_status_busy(True, f"모델 '{alias}' 다운로드 중 (네트워크에 따라 1~4분 소요)...")
+
+        def _worker() -> None:
+            try:
+                resolved, mpath = pull_crispasr_model(alias)
+                ok, msg = True, f"모델 '{resolved}' 캐시 완료 ({mpath.name})"
+            except Exception as exc:
+                ok, msg = False, f"모델 다운로드 실패: {exc}"
+
+            def _done() -> None:
+                if not self.winfo_exists():
+                    return
+                self._set_status_busy(False, f"✓ {msg}" if ok else "")
+                self._refresh_status_tab()
+                if not ok:
+                    messagebox.showerror("다운로드 오류", msg, parent=self)
+
+            try:
+                self.after(0, _done)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _pick_out_dir(self) -> None:
         chosen = filedialog.askdirectory(
@@ -634,6 +1108,15 @@ class SettingsDialog(tk.Toplevel):
         if chosen:
             self.glossary_var.set(str(Path(chosen).resolve()))
 
+    def _pick_context(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="LLM 오인식 교정표 / 컨텍스트 파일 선택",
+            filetypes=[("Markdown / Text", "*.md *.txt"), ("All files", "*.*")],
+            parent=self,
+        )
+        if chosen:
+            self.context_var.set(str(Path(chosen).resolve()))
+
     def _save(self) -> None:
         self._app.apply_settings(
             engine=self.engine_var.get(),
@@ -642,6 +1125,7 @@ class SettingsDialog(tk.Toplevel):
             offline=self.offline_var.get(),
             output_dir=self.out_dir_var.get(),
             glossary_file=self.glossary_var.get(),
+            context_file=self.context_var.get(),
             prompt=self.prompt_var.get(),
         )
         self.destroy()
@@ -716,11 +1200,13 @@ class SorimdApp:
         self.out_dir_var = tk.StringVar(value=str(resolved_out))
         self.prompt_var = tk.StringVar(value=prefs.prompt)
         self.glossary_var = tk.StringVar(value=prefs.glossary_file)
+        self.context_var = tk.StringVar(value=prefs.context_file)
         self.device_var = tk.StringVar(value="")
         self.capture_loopback_var = tk.BooleanVar(
             value=bool(prefs.capture_loopback and self._loopback_supported)
         )
         self.loopback_device_var = tk.StringVar(value="")
+        self._last_health_status = "ok"
 
         # Live UI state variables
         self.runtime_banner_var = tk.StringVar(value="")
@@ -728,6 +1214,7 @@ class SorimdApp:
         self.rec_state_var = tk.StringVar(value="대기 중")
         self.db_readout_var = tk.StringVar(value="-60.0 dB | 대기 중")
         self.clip_warn_var = tk.StringVar(value="")
+        self.health_warn_var = tk.StringVar(value="")
         self.selected_files_var = tk.StringVar(value="변환할 외부 파일을 선택하거나 왼쪽에서 바로 녹음하세요.")
         self.status_var = tk.StringVar(value="준비됨")
         self.init_est_var = tk.StringVar(value="-")
@@ -856,7 +1343,14 @@ class SorimdApp:
         self.vu_meter.pack(fill=tk.X, pady=(0, 2))
         ttk.Label(
             rec_card, textvariable=self.db_readout_var, font=("Consolas", 8), foreground="#475569"
-        ).pack(anchor=tk.W, pady=(0, 8))
+        ).pack(anchor=tk.W, pady=(0, 2))
+        self.health_warn_lbl = ttk.Label(
+            rec_card,
+            textvariable=self.health_warn_var,
+            font=("Segoe UI", 9, "bold"),
+            foreground="#b45309",
+        )
+        self.health_warn_lbl.pack(anchor=tk.W, pady=(0, 6))
 
         rec_btns = ttk.Frame(rec_card)
         rec_btns.pack(fill=tk.X, pady=(2, 8))
@@ -1084,6 +1578,7 @@ class SorimdApp:
             auto_stt=self.auto_stt_var.get(),
             output_dir=self.out_dir_var.get(),
             glossary_file=self.glossary_var.get(),
+            context_file=self.context_var.get(),
             prompt=self.prompt_var.get(),
             device_name=self.device_var.get(),
             capture_loopback=self.capture_loopback_var.get(),
@@ -1103,6 +1598,7 @@ class SorimdApp:
         offline: bool,
         output_dir: str,
         glossary_file: str,
+        context_file: str = "",
         prompt: str,
     ) -> None:
         self.engine_var.set(engine)
@@ -1112,6 +1608,7 @@ class SorimdApp:
         if output_dir.strip():
             self.out_dir_var.set(str(Path(output_dir).expanduser().resolve()))
         self.glossary_var.set(glossary_file.strip())
+        self.context_var.set(context_file.strip())
         self.prompt_var.set(prompt.strip())
         self._update_runtime_banner()
         self._persist_prefs()
@@ -1289,14 +1786,22 @@ class SorimdApp:
     def _open_selected_transcript(self) -> None:
         row = self._get_selected_recording()
         target: Path | None = None
+        audio_target: Path | None = None
         if row is not None and row.get("markdown_path"):
             target = row["markdown_path"]
+            audio_target = row.get("path")
         elif self._last_md_path and self._last_md_path.is_file():
             target = self._last_md_path
         if target is None or not target.is_file():
             messagebox.showinfo("결과 없음", "아직 변환된 .transcript.md 파일이 없습니다.")
             return
-        TranscriptViewerDialog(self.root, target)
+        TranscriptViewerDialog(
+            self.root,
+            target,
+            audio_path=audio_target,
+            player=self._player,
+            context_file=self.context_var.get(),
+        )
 
     # --- External file selection ---
 
@@ -1399,6 +1904,22 @@ class SorimdApp:
         self._player.stop()
         out_dir = Path(self.out_dir_var.get() or ".").expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            free_bytes = shutil.disk_usage(out_dir).free
+            if free_bytes < _LOW_DISK_WARNING_BYTES:
+                free_mb = free_bytes / (1024 * 1024)
+                ok_disk = messagebox.askyesno(
+                    "디스크 여유 공간 부족 경고",
+                    f"저장 드라이브의 여유 공간이 {free_mb:.0f} MB로 부족합니다.\n"
+                    "(1시간 녹음 임시 파일에 약 320MB가 필요합니다.)\n\n"
+                    "그래도 녹음을 시작할까요?",
+                    default=messagebox.NO,
+                    parent=self.root,
+                )
+                if not ok_disk:
+                    return
+        except OSError:
+            pass
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
         part_path = out_dir / f"{stamp}_recording{WAV_PART_SUFFIX}"
         use_loopback = bool(self.capture_loopback_var.get() and self._loopback_supported)
@@ -1424,6 +1945,8 @@ class SorimdApp:
         self.rec_state_var.set("● 녹음 중")
         self.rec_state_lbl.configure(foreground="#dc2626")
         self.clip_warn_var.set("")
+        self.health_warn_var.set("")
+        self._last_health_status = "ok"
         if use_loopback:
             self.status_var.set("회의 녹음 중... (마이크 + PC 출력 · 실시간 저장 · 절전 방지 ON)")
             self._append_log(
@@ -1489,6 +2012,8 @@ class SorimdApp:
             self.rec_timer_var.set("00:00:00")
             self.db_readout_var.set("-60.0 dB | 대기 중")
             self.clip_warn_var.set("")
+            self.health_warn_var.set("")
+            self._last_health_status = "ok"
             self.vu_meter.reset()
 
         if wav_part is None:
@@ -1785,6 +2310,19 @@ class SorimdApp:
                 self.clip_warn_var.set(f"⚠ 찢어짐(클리핑) {snap.clip_count}회")
             else:
                 self.clip_warn_var.set("")
+
+            health = self._recorder.health_snapshot()
+            if health.status != "ok":
+                self.health_warn_var.set(health.headline)
+                self.health_warn_lbl.configure(
+                    foreground="#dc2626" if health.status == "stream_stalled" else "#b45309"
+                )
+                if self._last_health_status != health.status:
+                    self._append_log(f"녹음 경고: {health.headline}")
+            else:
+                if self.health_warn_var.get():
+                    self.health_warn_var.set("")
+            self._last_health_status = health.status
         self.root.after(100, self._poll_audio_meter)
 
     def _poll_resources(self) -> None:

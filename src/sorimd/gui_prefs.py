@@ -34,6 +34,7 @@ class GuiPreferences:
     auto_stt: bool = True
     output_dir: str = ""
     glossary_file: str = ""
+    context_file: str = ""
     prompt: str = ""
     device_name: str = ""
     capture_loopback: bool = False
@@ -61,6 +62,7 @@ def load_gui_prefs(prefs_path: Path | None = None) -> GuiPreferences:
                 "auto_stt",
                 "output_dir",
                 "glossary_file",
+                "context_file",
                 "prompt",
                 "device_name",
                 "capture_loopback",

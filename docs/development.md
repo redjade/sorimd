@@ -93,8 +93,9 @@ sorimd/
 │   ├── cli.py                # Click 기반 자기서술형 CLI (--help, stdout JSON 계약)
 │   ├── gui.py                # Tkinter/ttk 일반 사용자 GUI + 마이크 점검 + 내장 뷰어
 │   ├── gui_prefs.py          # GUI 설정 영구 저장, 녹음 목록 조회, 쌍 파일 이름 변경
-│   ├── recorder.py           # sounddevice WASAPI 실시간 .wav.part 스트리밍 녹음, 크래시 복구, 청크 .m4a 인코딩, 진단, 재생
+│   ├── recorder.py           # sounddevice WASAPI + PyAudioWPatch Loopback 스트리밍 녹음, 무음/끊김 감지, 크래시 복구, 타임스탬프 탐색 재생
 │   ├── power.py              # Windows SetThreadExecutionState 기반 녹음·STT 중 자동 절전 방지
+│   ├── updater.py            # 로컬 Git 저장소 / 설치형 패키지 최신 여부(up-to-date) 확인·업데이트 및 런타임/모델 상태 조회
 │   ├── audio.py              # PyAV 기반 .m4a 프로빙 및 16kHz 디코딩 (무설치 ffmpeg)
 │   ├── formatter.py          # YAML frontmatter + 침묵 기반 시간대 마크다운/JSON 렌더러
 │   ├── telemetry.py          # 초기/실시간 ETA 계산 및 psutil CPU/RAM 모니터링
@@ -115,7 +116,8 @@ sorimd/
     ├── test_cli.py           # --help 계약, doctor/models/probe/transcribe, 종료 코드 3
     ├── test_telemetry.py     # 초기/실시간 ETA, 리소스, .m4a 인코딩
     ├── test_vulkan.py        # GGML 모델 해석, auto 엔진 선택, 오프라인 오류
-    ├── test_streaming_recorder.py # 실시간 .wav.part 스트리밍, 크래시 헤더 복구, 청크 .m4a 인코딩, 절전 방지
+    ├── test_streaming_recorder.py # 실시간 .wav.part 스트리밍, WASAPI Loopback 믹싱, 크래시 복구, 절전 방지
+    ├── test_track1_features.py    # 무음/끊김 감지, 타임스탬프 점프/LLM 복사, 로컬 Git/상태 대시보드
     └── test_gui_features.py  # 마이크 5초 분석(적정/클리핑/노이즈게이트), 이름 변경, GUI 스모크
 ```
 

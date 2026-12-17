@@ -566,6 +566,16 @@ class AudioMeterSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class RecordingHealthSnapshot:
+    """Real-time recording health diagnostics (startup mute, sustained silence, device disconnect)."""
+
+    status: Literal["ok", "mute_warning", "silence_warning", "stream_stalled"]
+    headline: str
+    silent_seconds: float = 0.0
+    stalled_seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class MicCheckResult:
     """Diagnostic summary for a short (e.g. 5s) microphone test recording."""
 
@@ -742,6 +752,9 @@ class AudioRecorder:
         self._peak_db = MIN_DB
         self._clip_count = 0
         self._last_clip_mono = 0.0
+        self._last_callback_mono = 0.0
+        self._silent_since_mono: float | None = None
+        self._ever_heard_sound = False
 
     @property
     def is_recording(self) -> bool:
@@ -804,6 +817,52 @@ class AudioRecorder:
             clip_count=self._clip_count,
             is_clipping_now=clipping_now,
             zone=zone,
+        )
+
+    def health_snapshot(
+        self,
+        *,
+        now: float | None = None,
+        startup_mute_sec: float = 5.0,
+        ongoing_silence_sec: float = 15.0,
+        stall_sec: float = 2.5,
+    ) -> RecordingHealthSnapshot:
+        """Detect muted mic at start, sustained silence, or audio device disconnect mid-recording."""
+        if not self._recording or self._paused:
+            return RecordingHealthSnapshot(status="ok", headline="")
+
+        cur = time.monotonic() if now is None else float(now)
+        stalled = max(0.0, cur - self._last_callback_mono) if self._last_callback_mono > 0 else 0.0
+        if stalled >= stall_sec:
+            return RecordingHealthSnapshot(
+                status="stream_stalled",
+                headline=f"⚠ 마이크 입력 중단 ({stalled:.0f}초) — 장치 연결/블루투스 상태를 확인하세요!",
+                stalled_seconds=round(stalled, 1),
+            )
+
+        silent_sec = (
+            max(0.0, cur - self._silent_since_mono)
+            if self._silent_since_mono is not None
+            else 0.0
+        )
+        if not self._ever_heard_sound and silent_sec >= startup_mute_sec:
+            return RecordingHealthSnapshot(
+                status="mute_warning",
+                headline=f"⚠ 시작 후 {silent_sec:.0f}초째 소리 없음 — 마이크 음소거(Mute)가 켜져 있나요?",
+                silent_seconds=round(silent_sec, 1),
+            )
+        if self._ever_heard_sound and silent_sec >= ongoing_silence_sec:
+            return RecordingHealthSnapshot(
+                status="silence_warning",
+                headline=f"⚠ {silent_sec:.0f}초째 완전 무음 — 마이크 음소거/연결 상태를 확인하세요",
+                silent_seconds=round(silent_sec, 1),
+            )
+
+        return RecordingHealthSnapshot(
+            status="ok",
+            headline="",
+            silent_seconds=round(silent_sec, 1),
+            stalled_seconds=round(stalled, 1),
         )
 
     def _writer_loop(
@@ -970,6 +1029,9 @@ class AudioRecorder:
             self._peak_db = MIN_DB
             return
 
+        now_mono = time.monotonic()
+        self._last_callback_mono = now_mono
+
         mono = np.asarray(indata[:, 0], dtype=np.float32).copy()
         if mono.size:
             rms = float(np.sqrt(np.mean(mono * mono)))
@@ -979,7 +1041,14 @@ class AudioRecorder:
             self._peak_db = linear_to_db(peak)
             if peak >= CLIP_THRESHOLD:
                 self._clip_count += 1
-                self._last_clip_mono = time.monotonic()
+                self._last_clip_mono = now_mono
+
+            has_sound = (self._rms_db > -55.0) or (self._peak_db > -48.0)
+            if has_sound:
+                self._ever_heard_sound = True
+                self._silent_since_mono = None
+            elif self._silent_since_mono is None:
+                self._silent_since_mono = now_mono
 
         if self.capture_loopback and mono.size:
             lb_chunk = self._loopback_buf.pop(int(mono.size))
@@ -1005,6 +1074,9 @@ class AudioRecorder:
         self._peak_db = MIN_DB
         self._clip_count = 0
         self._last_clip_mono = 0.0
+        self._last_callback_mono = 0.0
+        self._silent_since_mono: float | None = None
+        self._ever_heard_sound = False
         self._accumulated_sec = 0.0
         self._paused = False
 
@@ -1039,6 +1111,9 @@ class AudioRecorder:
             raise
 
         self._segment_start_mono = time.monotonic()
+        self._last_callback_mono = self._segment_start_mono
+        self._silent_since_mono = self._segment_start_mono
+        self._ever_heard_sound = False
         self._recording = True
 
     def _stop_writer_thread(self, *, remove_part: bool = False) -> None:
@@ -1072,7 +1147,10 @@ class AudioRecorder:
         if not self._recording or not self._paused:
             return
         self._loopback_buf.clear()
-        self._segment_start_mono = time.monotonic()
+        now_mono = time.monotonic()
+        self._segment_start_mono = now_mono
+        self._last_callback_mono = now_mono
+        self._silent_since_mono = now_mono
         self._paused = False
 
     def stop_and_finalize_wav(self) -> tuple[Path, int, int]:
@@ -1175,11 +1253,14 @@ class AudioRecorder:
 
 
 class AudioPlayer:
-    """Simple non-blocking audio player for mic test samples and saved .m4a/.wav/.mp3 files."""
+    """Simple non-blocking audio player with cached timestamp-seek playback."""
 
     def __init__(self) -> None:
         self._playing = False
+        self._play_token = 0
         self._lock = threading.Lock()
+        self._cache_key: tuple[Path, int] | None = None
+        self._cache_samples: np.ndarray | None = None
 
     @property
     def is_playing(self) -> bool:
@@ -1187,11 +1268,25 @@ class AudioPlayer:
 
     def stop(self) -> None:
         with self._lock:
+            self._play_token += 1
             self._playing = False
             try:
                 sd.stop()
             except Exception:
                 pass
+
+    def _load_cached_16k(self, audio_path: Path) -> np.ndarray:
+        resolved = audio_path.expanduser().resolve()
+        mtime_ns = resolved.stat().st_mtime_ns
+        key = (resolved, mtime_ns)
+        with self._lock:
+            if self._cache_key == key and self._cache_samples is not None:
+                return self._cache_samples
+        samples = decode_to_float32_16k_mono(resolved)
+        with self._lock:
+            self._cache_key = key
+            self._cache_samples = samples
+        return samples
 
     def play_samples(
         self,
@@ -1202,18 +1297,23 @@ class AudioPlayer:
         self.stop()
         mono = np.asarray(samples, dtype=np.float32).reshape(-1)
 
+        with self._lock:
+            token = self._play_token
+            self._playing = True
+
         def _run() -> None:
-            with self._lock:
-                self._playing = True
             try:
                 sd.play(mono, samplerate=sample_rate)
                 sd.wait()
             except Exception:
                 pass
             finally:
+                should_notify = False
                 with self._lock:
-                    self._playing = False
-                if on_finished is not None:
+                    if self._play_token == token:
+                        self._playing = False
+                        should_notify = True
+                if should_notify and on_finished is not None:
                     on_finished()
 
         threading.Thread(target=_run, daemon=True).start()
@@ -1224,24 +1324,42 @@ class AudioPlayer:
         on_finished: Any = None,
         on_error: Any = None,
     ) -> None:
+        self.play_file_from(audio_path, 0.0, on_finished=on_finished, on_error=on_error)
+
+    def play_file_from(
+        self,
+        audio_path: Path,
+        start_seconds: float,
+        on_finished: Any = None,
+        on_error: Any = None,
+    ) -> None:
+        """Play an audio file starting from `start_seconds` (cached 16kHz decode for instant seek)."""
         self.stop()
+        with self._lock:
+            token = self._play_token
+            self._playing = True
 
         def _run() -> None:
-            with self._lock:
-                self._playing = True
             try:
-                samples = decode_to_float32_16k_mono(audio_path)
-                if not self._playing:
-                    return
-                sd.play(samples, samplerate=16000)
+                samples = self._load_cached_16k(audio_path)
+                with self._lock:
+                    if self._play_token != token:
+                        return
+                start_idx = max(0, int(round(max(0.0, float(start_seconds)) * 16000.0)))
+                if start_idx >= samples.size:
+                    start_idx = max(0, samples.size - 16000)
+                sd.play(samples[start_idx:], samplerate=16000)
                 sd.wait()
             except Exception as exc:
                 if on_error is not None:
                     on_error(str(exc))
             finally:
+                should_notify = False
                 with self._lock:
-                    self._playing = False
-                if on_finished is not None:
+                    if self._play_token == token:
+                        self._playing = False
+                        should_notify = True
+                if should_notify and on_finished is not None:
                     on_finished()
 
         threading.Thread(target=_run, daemon=True).start()
